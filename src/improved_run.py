@@ -16,7 +16,7 @@ from .tumor_features import FEATURES, feature_table
 from .updated_data import CLASSES, TASKS
 from .updated_report import aggregate_updated
 from .updated_train import task_metrics
-from .utils import write_json
+from .utils import fingerprint, write_json
 
 LOG = logging.getLogger('renal_improved')
 METRICS = ['auroc', 'macro_f1', 'balanced_accuracy']
@@ -39,8 +39,44 @@ def output_directory(improved: dict, original: dict) -> Path:
     return out
 
 
+def scan_signature(path) -> list:
+    """Size and modification time of a scan file, or of every file in a DICOM directory."""
+    path = Path(path)
+    if path.is_file():
+        return [path.name, path.stat().st_size, path.stat().st_mtime_ns]
+    if path.is_dir():
+        return sorted([str(f.relative_to(path)), f.stat().st_size, f.stat().st_mtime_ns]
+                      for f in path.rglob('*') if f.is_file())
+    return ['missing', str(path)]
+
+
+def tumor_provenance(records: pd.DataFrame, settings: dict) -> dict:
+    """Everything tumor_features.csv depends on: patients, scan files, settings and code."""
+    from .tumor_features import settings as merged_settings
+    source = Path(__file__).parent
+    provenance = {'patients': records.patient_id.tolist(),
+                  'scans': {r.patient_id: [scan_signature(r.arterial_path), scan_signature(r.segmentation_path)]
+                            for r in records.itertuples(index=False)},
+                  'settings': merged_settings(settings),
+                  'code': {name: fingerprint(source / name) for name in ('tumor_features.py', 'preprocessing.py')}}
+    return json.loads(json.dumps(provenance))  # normalise tuples/numbers for comparison
+
+
+def cached_tumor_table(records: pd.DataFrame, settings: dict, out: Path, loader=None) -> tuple[pd.DataFrame, bool]:
+    """Reuse tumor_features.csv only if its recorded provenance matches exactly; else recalculate."""
+    path, meta = out / 'tumor_features.csv', out / 'tumor_features_provenance.json'
+    expected = tumor_provenance(records, settings)
+    if path.exists() and meta.exists() and json.loads(meta.read_text()) == expected:
+        return pd.read_csv(path), True
+    table = feature_table(records, settings, loader)
+    table.to_csv(path, index=False)
+    write_json(meta, expected)
+    return table, False
+
+
 def decide(rows: pd.DataFrame, max_drop: float) -> dict:
-    """Per task: 'use improved' only if no metric drops more than max_drop versus any original."""
+    """Per task: 'use improved' only if no metric drops more than max_drop versus any original
+    and the improved AUROC is higher than the best original AUROC for that task."""
     decisions = {}
     for task in TASKS:
         task_rows = rows.loc[rows.task.eq(task)] if len(rows) else rows
@@ -55,8 +91,19 @@ def decide(rows: pd.DataFrame, max_drop: float) -> dict:
         elif task_rows.difference.isna().any():
             decisions[task] = {'decision': 'keep original', 'reason': 'a metric is undefined'}
         else:
-            decisions[task] = {'decision': 'use improved',
-                               'reason': f'no metric drops more than {max_drop} vs any original'}
+            auroc = task_rows.loc[task_rows.metric.eq('auroc')]
+            best = auroc.sort_values('original_value', ascending=False).iloc[0] if len(auroc) else None
+            if best is None or pd.isna(best.improved_value) or pd.isna(best.original_value):
+                decisions[task] = {'decision': 'keep original', 'reason': 'AUROC is undefined'}
+            elif best.improved_value <= best.original_value:
+                decisions[task] = {'decision': 'keep original',
+                                   'reason': f'AUROC {best.improved_value:.3f} is not higher than the best original '
+                                             f'({best.original} {best.original_value:.3f})'}
+            else:
+                decisions[task] = {'decision': 'use improved',
+                                   'reason': f'no metric drops more than {max_drop} vs any original and AUROC '
+                                             f'{best.improved_value:.3f} beats the best original '
+                                             f'({best.original} {best.original_value:.3f})'}
     return decisions
 
 
@@ -95,13 +142,9 @@ def run_improved(improved: dict, original: dict, no_unest: bool = False, tumor_t
     seed = improved.get('seed', original['seed'])
 
     if tumor_table is None:
-        path = out / 'tumor_features.csv'
-        if path.exists() and set(pd.read_csv(path).patient_id) == set(records.patient_id):
-            tumor_table = pd.read_csv(path)
-        else:
-            tumor_table = feature_table(records, {**improved.get('tumor_features', {}),
-                                                  'tumor_label': original['preprocessing']['tumor_label']}, loader)
-            tumor_table.to_csv(path, index=False)
+        settings = {**improved.get('tumor_features', {}), 'tumor_label': original['preprocessing']['tumor_label']}
+        tumor_table, reused = cached_tumor_table(records, settings, out, loader)
+        LOG.info('IMPROVED tumor features %s', 'reused (inputs unchanged)' if reused else 'recalculated')
     tumor_table = tumor_table.set_index('patient_id').loc[records.patient_id, FEATURES]
     frame = records.copy()
     for column in FEATURES:
@@ -287,6 +330,29 @@ def save_final_models(out: Path, frame: pd.DataFrame, improved: dict, original: 
     return path
 
 
+MODEL_NAMES = {'clinical': 'clinical data only (no imaging)', 'clinical_tumor': 'clinical + tumor measurements',
+               'unest_pca': 'UNEST imaging features', 'avg_clinical_clinical_tumor': 'average of clinical and clinical + tumor',
+               'avg_clinical_unest': 'average of clinical and UNEST', 'avg_clinical_tumor_unest': 'average of clinical + tumor and UNEST',
+               'avg_all': 'average of clinical, clinical + tumor and UNEST'}
+
+
+def outer_fold_choices(improved_dir) -> dict:
+    """Per task, a plain description of the model chosen in each outer fold."""
+    path = Path(improved_dir) / 'model_selection.csv'
+    if not path.exists():
+        return {}
+    log = pd.read_csv(path)
+    result = {}
+    for task, rows in log.groupby('task'):
+        counts = rows.chosen.value_counts()
+        folds = len(rows)
+        if set(counts.index) == {'clinical'}:
+            result[task] = f'clinical data only, no imaging (all {folds} folds)'
+        else:
+            result[task] = '; '.join(f'{MODEL_NAMES.get(name, name)} {n}/{folds}' for name, n in counts.items())
+    return result
+
+
 def verdict(improved_dir) -> tuple[pd.DataFrame | None, str]:
     """Per-task verdict table and one overall sentence (or a 'No verdict yet' message).
 
@@ -300,15 +366,19 @@ def verdict(improved_dir) -> tuple[pd.DataFrame | None, str]:
     if not path.exists():
         return None, f'No verdict yet: the improved stage has not been run (no results in {improved_dir}).'
     rows = pd.read_csv(path)
+    choices = outer_fold_choices(improved_dir)
     table = []
     for task in TASKS:
+        chosen = choices.get(task, 'not recorded')
         auroc = rows.loc[rows.task.eq(task) & rows.metric.eq('auroc')].dropna(subset=['original_value'])
         if not len(auroc):
-            table.append({'task': task, 'winner': 'No verdict yet: no finished original model for this task'})
+            table.append({'task': task, 'new model (outer folds)': chosen,
+                          'winner': 'No verdict yet: no finished original model for this task'})
             continue
         best = auroc.sort_values('original_value', ascending=False).iloc[0]
         f1 = rows.loc[rows.task.eq(task) & rows.metric.eq('macro_f1') & rows.original.eq(best.original)].iloc[0]
-        entry = {'task': task, 'best original': best.original, 'original AUROC': best.original_value,
+        entry = {'task': task, 'best original': best.original, 'new model (outer folds)': chosen,
+                 'original AUROC': best.original_value,
                  'new AUROC': best.improved_value, 'AUROC new - old (95% CI)': _with_ci(best),
                  'original macro-F1': f1.original_value, 'new macro-F1': f1.improved_value,
                  'macro-F1 new - old (95% CI)': _with_ci(f1)}
@@ -356,5 +426,7 @@ def verdict_section(improved_dir) -> list[str]:
     blocks += [sentence,
                'A side wins a task only when the 95% paired-bootstrap CI of its AUROC difference excludes 0. '
                '"Best original" is the finished original model with the highest out-of-fold AUROC for that task. '
+               '"New model (outer folds)" is what inner CV picked in each outer fold; "clinical data only, no imaging" '
+               'means the new result for that task uses no CT information at all. '
                'Section G lists every comparison and the stricter model-to-use rule.']
     return blocks

@@ -37,6 +37,10 @@ def compare_oof(a,b,task,samples,seed):
              'ci_lower':ci.get(metric,{}).get('lower'),'ci_upper':ci.get(metric,{}).get('upper'),
              'valid_bootstraps':ci.get(metric,{}).get('valid_replicates'),'valid_n':int(valid.sum())} for metric in SUMMARY]
 
+def blank_missing(frame):
+    """Missing cells become '' (as fillna('') did) without filling a float column with a string."""
+    return frame.astype(object).where(frame.notna(),'')
+
 def markdown_table(frame,columns=None):
     if frame.empty:return 'Not yet available.'
     frame=frame[columns] if columns else frame
@@ -158,7 +162,7 @@ def generate_updated_report(config,run: Path,bootstrap=False,improved_dir=None):
     pd.DataFrame(historical).to_csv(run/'historical_descriptive_comparison.csv',index=False)
     completed=len(list(run.glob('*/*/*/fold_*/completion.json')))
     plan=json.loads((run/'experiment_plan.json').read_text()) if (run/'experiment_plan.json').exists() else {'planned_fold_runs':95}
-    source_counts=pd.DataFrame([dict(task=t,**{'valid':v['valid'],'masked':v['masked']},**v['classes']) for t,v in summary['final_label_counts'].items()]).fillna('')
+    source_counts=pd.DataFrame([dict(task=t,**{'valid':v['valid'],'masked':v['masked']},**v['classes']) for t,v in summary['final_label_counts'].items()]).pipe(blank_missing)
     primary=evaluations.loc[evaluations.variant.eq('primary')&evaluations.model.eq('multitask')&evaluations.metric.isin(['auroc','macro_f1','balanced_accuracy','positive_auprc'])]
     result_table=primary.pivot_table(index=['task','metric','valid_n'],columns='backbone',values='value').reset_index() if len(primary) else pd.DataFrame()
     best=[]

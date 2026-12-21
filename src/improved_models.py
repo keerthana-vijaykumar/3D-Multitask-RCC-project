@@ -28,7 +28,7 @@ AVERAGES = {'avg_clinical_clinical_tumor': ('clinical', 'clinical_tumor'),
             'avg_clinical_unest': ('clinical', 'unest_pca'),
             'avg_clinical_tumor_unest': ('clinical_tumor', 'unest_pca'),
             'avg_all': ('clinical', 'clinical_tumor', 'unest_pca')}
-DEFAULTS = {'C': 1.0, 'pca_components': 20, 'inner_folds': 5, 'inner_repeats': 3, 'min_auroc_gain': 0.02}
+DEFAULTS = {'C': 0.1, 'pca_components': 20, 'inner_folds': 5, 'inner_repeats': 3, 'min_auroc_gain': 0.02}
 
 
 def tumor_columns(frame: pd.DataFrame) -> list[str]:
@@ -70,7 +70,7 @@ def build(name: str, frame: pd.DataFrame, n_train: int, config: dict) -> tuple[P
     elif name == 'unest_pca':
         columns = unest_columns(frame)
         components = max(1, min(cfg['pca_components'], n_train - 1, len(columns)))
-        prep = Pipeline([('scale', StandardScaler()), ('pca', PCA(n_components=components, random_state=0))])
+        prep = Pipeline([('scale', StandardScaler()), ('pca', PCA(n_components=components, whiten=True, random_state=0))])
     else:
         raise ValueError(f'Unknown base model: {name}')
     check_inputs(columns)

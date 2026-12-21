@@ -22,7 +22,7 @@
     "crop_margin_mm": 40
   },
   "models": {
-    "C": 1.0,
+    "C": 0.1,
     "pca_components": 20,
     "inner_folds": 5,
     "inner_repeats": 3,

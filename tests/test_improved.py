@@ -209,12 +209,18 @@ class ModelTests(unittest.TestCase):
         self.assertNotIn('pathologic_size', columns)
 
 
-def comparison_rows(drop):
+def comparison_rows(drop, auroc_new=.80, originals=(('unest_frozen', .75),)):
+    """Comparison rows: AUROC old/new per original; grade macro-F1 changes by `drop`, others by +0.03."""
     rows = []
     for task in TASKS:
-        for metric in ['auroc', 'macro_f1', 'balanced_accuracy']:
-            difference = drop if (task, metric) == ('grade', 'macro_f1') else .03
-            rows.append({'task': task, 'metric': metric, 'original': 'unest_frozen', 'difference': difference})
+        for original, old_auroc in originals:
+            for metric in ['auroc', 'macro_f1', 'balanced_accuracy']:
+                if metric == 'auroc':
+                    old, new = old_auroc, auroc_new
+                else:
+                    old, new = .60, .60 + (drop if (task, metric) == ('grade', 'macro_f1') else .03)
+                rows.append({'task': task, 'metric': metric, 'original': original, 'original_value': old,
+                             'improved_value': new, 'difference': new - old})
     return pd.DataFrame(rows)
 
 
@@ -225,8 +231,141 @@ class DecisionTests(unittest.TestCase):
         self.assertIn('macro_f1', decisions['grade']['reason'])
         self.assertEqual(decisions['stage']['decision'], 'use improved')
         self.assertEqual(decide(comparison_rows(-.005), .01)['grade']['decision'], 'use improved')
-        self.assertEqual(decide(pd.DataFrame(columns=['task', 'metric', 'original', 'difference']), .01)['stage']['decision'],
-                         'keep original')
+        self.assertEqual(decide(pd.DataFrame(columns=['task', 'metric', 'original', 'original_value', 'improved_value',
+                                                      'difference']), .01)['stage']['decision'], 'keep original')
+
+    def test_use_improved_needs_higher_auroc_than_best_original(self):
+        # No metric drops more than 0.01, but AUROC is 0.005 below the original: keep original.
+        decisions = decide(comparison_rows(0, auroc_new=.745), .01)
+        self.assertTrue(all(d['decision'] == 'keep original' for d in decisions.values()))
+        self.assertIn('not higher than the best original', decisions['stage']['reason'])
+        # Equal AUROC is not higher either.
+        self.assertEqual(decide(comparison_rows(0, auroc_new=.75), .01)['stage']['decision'], 'keep original')
+        # Beats one original but not the best one (resnet18 at 0.79).
+        two = comparison_rows(0, auroc_new=.785, originals=(('unest_frozen', .75), ('resnet18', .79)))
+        decision = decide(two, .01)['stage']
+        self.assertEqual(decision['decision'], 'keep original')
+        self.assertIn('resnet18', decision['reason'])
+        better = decide(comparison_rows(0, auroc_new=.80, originals=(('unest_frozen', .75), ('resnet18', .79))), .01)
+        self.assertEqual(better['stage']['decision'], 'use improved')
+        self.assertIn('resnet18 0.790', better['stage']['reason'])
+
+
+class SettingsTests(unittest.TestCase):
+    def test_fixed_regularisation_and_whitened_pca(self):
+        from src.improved_models import DEFAULTS
+        self.assertEqual(DEFAULTS['C'], 0.1)
+        self.assertEqual(json.loads(Path('configs/improved.yaml').read_text())['models']['C'], 0.1)
+        frame = model_frame()
+        pipe, columns = build('unest_pca', frame, len(frame), {})
+        model = pipe.named_steps['model']
+        if 'alpha' in model.get_params():
+            self.assertAlmostEqual(model.get_params()['alpha'], 10.0)  # scikit-learn >= 1.10: alpha = 1/C
+        else:
+            self.assertAlmostEqual(model.get_params()['C'], 0.1)
+        self.assertTrue(pipe.named_steps['prep'].named_steps['pca'].whiten)
+        transformed = pipe.named_steps['prep'].fit_transform(frame[columns])
+        np.testing.assert_allclose(transformed.std(axis=0, ddof=1), 1, atol=1e-6)  # whitened components
+
+    def test_report_blank_cells_without_fillna_warning(self):
+        import warnings
+        from src.updated_report import blank_missing, markdown_table
+        counts = {'subtype': {'valid': 183, 'masked': 0, 'classes': {'clear_cell_rcc': 143, 'papillary': 21, 'chromophobe': 19}},
+                  'grade': {'valid': 164, 'masked': 19, 'classes': {'low_1_2': 113, 'high_3_4': 51}},
+                  'necrosis': {'valid': 178, 'masked': 5, 'classes': {'absent': 137, 'present': 41}},
+                  'stage': {'valid': 183, 'masked': 0, 'classes': {'pT1_pT2': 138, 'pT3_pT4': 45}}}
+        frame = pd.DataFrame([dict(task=t, valid=v['valid'], masked=v['masked'], **v['classes']) for t, v in counts.items()])
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            table = markdown_table(blank_missing(frame))
+        # Exactly what the previous fillna('') version produced.
+        expected = ('| task | valid | masked | clear_cell_rcc | papillary | chromophobe | low_1_2 | high_3_4 | absent | present | pT1_pT2 | pT3_pT4 |\n'
+                    '|---|---|---|---|---|---|---|---|---|---|---|---|\n'
+                    '| subtype | 183 | 0 | 143.0000 | 21.0000 | 19.0000 |  |  |  |  |  |  |\n'
+                    '| grade | 164 | 19 |  |  |  | 113.0000 | 51.0000 |  |  |  |  |\n'
+                    '| necrosis | 178 | 5 |  |  |  |  |  | 137.0000 | 41.0000 |  |  |\n'
+                    '| stage | 183 | 0 |  |  |  |  |  |  |  | 138.0000 | 45.0000 |')
+        self.assertEqual(table, expected)
+
+
+class TumorCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        rows = []
+        for number, radius in [(1, 12.0), (2, 15.0)]:
+            ct, mask = phantom((1, 1, 2), radius=radius)
+            ct_path, mask_path = root / f'ct{number}.nii.gz', root / f'mask{number}.nii.gz'
+            nib.save(ct, ct_path)
+            nib.save(mask, mask_path)
+            rows.append({'patient_id': f'KiTS-{number:05d}', 'arterial_path': str(ct_path), 'segmentation_path': str(mask_path)})
+        self.records = pd.DataFrame(rows)
+        self.out = root / 'improved'
+        self.out.mkdir()
+        self.calls = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def loader(self, ct_path, mask_path):
+        self.calls.append(ct_path)
+        return nib.load(ct_path), nib.load(mask_path)
+
+    def cached(self, records=None, settings=None):
+        from src.improved_run import cached_tumor_table
+        self.calls.clear()
+        table, reused = cached_tumor_table(self.records if records is None else records,
+                                           settings or {'tumor_label': 2}, self.out, self.loader)
+        return table, reused
+
+    def test_reused_only_when_inputs_unchanged(self):
+        import os
+        first, reused = self.cached()
+        self.assertFalse(reused)
+        self.assertEqual(len(self.calls), 2)
+        again, reused = self.cached()
+        self.assertTrue(reused)
+        self.assertEqual(self.calls, [])
+        pd.testing.assert_frame_equal(first, again)
+        _, reused = self.cached(settings={'tumor_label': 2, 'low_hu_threshold': 20})  # settings changed
+        self.assertFalse(reused)
+        _, reused = self.cached()  # back to the original settings: recomputed, then cached again
+        self.assertFalse(reused)
+        self.assertTrue(self.cached()[1])
+        path = Path(self.records.arterial_path[0])
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10 ** 9))  # scan file changed
+        self.assertFalse(self.cached()[1])
+        self.assertTrue(self.cached()[1])
+        self.assertFalse(self.cached(records=self.records.head(1))[1])  # patients changed
+        self.assertFalse(self.cached()[1])
+        with mock.patch('src.improved_run.fingerprint', return_value='different-code'):
+            self.assertFalse(self.cached()[1])  # tumor_features.py changed
+
+    def test_existing_csv_without_provenance_is_recalculated(self):
+        pd.DataFrame({'patient_id': self.records.patient_id, **{f: 0.0 for f in FEATURES}}).to_csv(
+            self.out / 'tumor_features.csv', index=False)
+        table, reused = self.cached()
+        self.assertFalse(reused)
+        self.assertGreater(table.volume_ml.min(), 1)  # real measurements replaced the stale zeros
+
+
+class OuterFoldChoiceTests(unittest.TestCase):
+    def test_verdict_names_outer_fold_models_and_flags_clinical_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_comparison(Path(tmp), [{'task': t, 'original': 'unest_frozen', 'original_value': .7,
+                                          'improved_value': .72, 'difference': .02, 'ci_lower': -.03, 'ci_upper': .07}
+                                         for t in ['subtype', 'grade', 'necrosis']])
+            chosen = {'subtype': ['clinical'] * 5, 'grade': ['clinical_tumor'] * 3 + ['clinical'] * 2,
+                      'necrosis': ['avg_all'] * 5}
+            pd.DataFrame([{'task': t, 'fold': f, 'chosen': c} for t, names in chosen.items()
+                          for f, c in enumerate(names)]).to_csv(Path(tmp) / 'model_selection.csv', index=False)
+            frame, _ = verdict(tmp)
+        column = frame.set_index('task')['new model (outer folds)']
+        self.assertEqual(column['subtype'], 'clinical data only, no imaging (all 5 folds)')
+        self.assertEqual(column['grade'], 'clinical + tumor measurements 3/5; clinical data only (no imaging) 2/5')
+        self.assertEqual(column['necrosis'], 'average of clinical, clinical + tumor and UNEST 5/5')
+        self.assertEqual(column['stage'], 'not recorded')
 
 
 class ImportanceAndFinalModelTests(unittest.TestCase):
@@ -342,6 +481,13 @@ class PipelineIntegrationTests(unittest.TestCase):
         data = clinical_labels(config)
         records = data.query('subtype >= 0').sort_values('patient_id').reset_index(drop=True)
         records['fold'] = balanced_folds(records, 3, config['seed'])
+        scans = root / 'scans'
+        scans.mkdir()
+        for pid in records.patient_id:  # placeholder scan files: only their signatures are used
+            (scans / f'{pid}_ct.nii.gz').write_bytes(pid.encode())
+            (scans / f'{pid}_seg.nii.gz').write_bytes(pid.encode())
+        records['arterial_path'] = [str(scans / f'{p}_ct.nii.gz') for p in records.patient_id]
+        records['segmentation_path'] = [str(scans / f'{p}_seg.nii.gz') for p in records.patient_id]
         out = Path(config['output_dir'])
         out.mkdir(parents=True)
         records.to_csv(out / 'dataset_manifest.csv', index=False)
@@ -437,7 +583,10 @@ class PipelineIntegrationTests(unittest.TestCase):
         from scripts import train_updated
         out = Path(self.tmp.name) / 'e2e_improved'
         out.mkdir()
+        from src.improved_run import tumor_provenance
+        from src.utils import write_json
         self.tumor.to_csv(out / 'tumor_features.csv', index=False)  # stands in for features from scans
+        write_json(out / 'tumor_features_provenance.json', tumor_provenance(self.records, {'tumor_label': 2}))
         improved_path = Path(self.tmp.name) / 'improved.yaml'
         improved_path.write_text(json.dumps({**self.improved, 'output_dir': str(out)}))
         config_path = Path(self.tmp.name) / 'e2e.yaml'
@@ -559,6 +708,8 @@ class PipelineIntegrationTests(unittest.TestCase):
         frame, sentence = verdict(out)
         self.assertIn(sentence, report)
         self.assertIn('Average AUROC', sentence)
+        self.assertIn('new model (outer folds)', report)
+        self.assertNotIn('not recorded', report)
         for task in TASKS:
             winner = frame.set_index('task').loc[task, 'winner']
             self.assertIn(f'| {winner} |', report)
