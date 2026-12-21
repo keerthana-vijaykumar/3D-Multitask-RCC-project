@@ -1,0 +1,40 @@
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+data/
+*.csv
+*.tcia
+outputs/
+logs/
+checkpoints/
+
+pretrained/
+.deps/
+
+# Local clinical inputs and derived patient-level/visual outputs
+clinical/
+plots/
+*.pdf
+
+# Model artifacts and medical images
+*.pt
+*.pth
+*.ckpt
+*.npy
+*.npz
+*.nii
+*.nii.gz
+*.dcm
+
+# Local credentials, environment files, and editor state
+.env
+.env.*
+!.env.example
+.aws/
+.codex/
+.deps/
+*.pem
+*.key
+.idea/
+.vscode/

@@ -1,0 +1,64 @@
+{
+  "seed": 2026,
+  "clinical_path": "C4KC-KiTS_Clinical-Data_Version-1 (1).csv",
+  "dicom_root": "data/manifest-1592488683281/C4KC-KiTS",
+  "nifti_root": "data/kits19",
+  "output_dir": "outputs",
+  "log_dir": "logs",
+  "preprocessing": {
+    "spacing": [
+      2.0,
+      2.0,
+      2.0
+    ],
+    "roi_shape": [
+      96,
+      96,
+      96
+    ],
+    "margin_mm": [
+      25,
+      25,
+      25
+    ],
+    "hu_clip": [
+      -200,
+      400
+    ],
+    "tumor_label": 2,
+    "allowed_labels": [
+      0,
+      1,
+      2
+    ]
+  },
+  "qc": {
+    "min_slices": 8,
+    "min_tumor_ml": 0.01,
+    "max_tumor_ml": 5000,
+    "min_body_overlap": 0.9,
+    "visualize_examples": 5
+  },
+  "training": {
+    "folds": 5,
+    "epochs": 60,
+    "batch_size": 2,
+    "workers": 0,
+    "learning_rate": 0.0003,
+    "weight_decay": 0.01,
+    "accumulation_steps": 2,
+    "amp": true,
+    "patience": 12,
+    "base_channels": 16,
+    "task_weights": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "bootstrap_samples": 1000,
+    "ablation": "multimodal",
+    "tensorboard": true,
+    "sanity_steps": 30,
+    "sanity_max_loss_ratio": 0.8
+  }
+}

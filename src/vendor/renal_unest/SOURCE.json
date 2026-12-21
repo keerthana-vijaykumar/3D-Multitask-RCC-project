@@ -1,0 +1,35 @@
+{
+  "repository": "MONAI/renalStructures_UNEST_segmentation",
+  "revision": "f15df38db78f38865c8d49cbc4631f7a7286ef3b",
+  "change": "Only UNesT absolute bundle imports changed to relative package imports.",
+  "files": {
+    "__init__.py": {
+      "upstream_sha256": "b3d76349dea4bd588f9c5bcc475d4381ddf42efe2863a15a3c9af86592592ead",
+      "local_sha256": "b3d76349dea4bd588f9c5bcc475d4381ddf42efe2863a15a3c9af86592592ead"
+    },
+    "unest.py": {
+      "upstream_sha256": "530e4caed71a34152263759eae5f4f1429bd3bcd167cdcb724d85f6136c5199d",
+      "local_sha256": "0563863602b8fb1b2bcdc518cd6cee72aebe663f25f61c575997fc221dd1dbbc"
+    },
+    "unest_block.py": {
+      "upstream_sha256": "dec389f37991f07c0803f85e8d3041c86f597c583fb08b0aa9179fae61b7faa1",
+      "local_sha256": "dec389f37991f07c0803f85e8d3041c86f597c583fb08b0aa9179fae61b7faa1"
+    },
+    "patchEmbed3D.py": {
+      "upstream_sha256": "c115045843b844119aff508498c65627b2e97e32dab1d026bc0f9c8ba00f8d42",
+      "local_sha256": "c115045843b844119aff508498c65627b2e97e32dab1d026bc0f9c8ba00f8d42"
+    },
+    "nest_transformer_3D.py": {
+      "upstream_sha256": "3bc882fc948301b5a57b6919088a4d8d9a11d931add1b6765435213887dbfefd",
+      "local_sha256": "3bc882fc948301b5a57b6919088a4d8d9a11d931add1b6765435213887dbfefd"
+    },
+    "nest/__init__.py": {
+      "upstream_sha256": "d9dde32a3a5ac3578b5fa8c1fecab9b7af7311a852017bef1e3016c98e7bfe53",
+      "local_sha256": "d9dde32a3a5ac3578b5fa8c1fecab9b7af7311a852017bef1e3016c98e7bfe53"
+    },
+    "nest/utils.py": {
+      "upstream_sha256": "c4beaa898e7a846de407b82378f5f3f54516718147c03da021e05b278f884b9a",
+      "local_sha256": "c4beaa898e7a846de407b82378f5f3f54516718147c03da021e05b278f884b9a"
+    }
+  }
+}

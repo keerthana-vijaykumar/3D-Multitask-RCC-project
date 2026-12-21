@@ -1,0 +1,104 @@
+# Updated four-task renal CT study
+
+This protocol uses the updated 210-row clinical CSV and selects 183 RCC cases: 143 clear-cell, 21 papillary and 19 chromophobe. Historical experiments remain under `outputs/runs/renal_main_01` and `outputs/probes/renal_unest_frozen_01`. Every new artifact goes under `outputs/updated_four_task`.
+
+## Clinical definitions
+
+| Endpoint | Class counts | Masked labels |
+|---|---|---|
+| Histology | clear-cell 143; papillary 21; chromophobe 19 | 0 |
+| WHO/ISUP grade | low (1–2) 113; high (3–4) 51 | 19 chromophobe |
+| Necrosis | absent 137; present 41 | 5 unknown malignant cases |
+| T-stage | pT1–2 138; pT3–4 45 | 0 |
+
+The original KiTS metadata confirms that 18 stage-zero patients are benign, and that five selected malignant cases have missing necrosis. Consequently, the initial statement that all 23 missing necrosis labels are benign does not match the source. Missing values remain masked. WHO/ISUP grade is used for clear-cell and papillary RCC, and never assigned to chromophobe. Original metadata, exact missing IDs and exclusions are saved in the cohort audits. Grading guidance: [EAU](https://uroweb.org/guidelines/renal-cell-carcinoma/chapter/epidemiology-aetiology-and-pathology); coding source: [KiTS JSON](https://github.com/neheller/kits19/blob/master/data/kits.json).
+
+Primary clinical features are age, BMI, radiographic size, sex and smoking history. Confirm their intended preoperative availability in any future dataset. Ischemia time is excluded from every primary/preoperative model. A separately labeled exploratory postoperative arm adds measured ischemia minutes, missingness and non-applicability status. All imputation, category encoding and scaling fit training patients only.
+
+## VS Code setup and execution
+
+Open this directory as the VS Code workspace, select a Python interpreter, then use the integrated terminal:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-transfer.txt
+python -m unittest discover -s tests -v
+python -m scripts.prepare_updated --config configs/updated_four_task.yaml
+python -m scripts.train_updated --config configs/updated_four_task.yaml
+```
+
+The `.yaml` configuration uses JSON syntax, a valid YAML subset. The primary CSV is copied into `clinical/C4KC-KiTS_Clinical-Data-updated.csv`; source data are not edited. CT/mask paths are resolved through the existing patient inventory. If moving machines, update the input paths in a **new** configuration before preparing data.
+
+The official renal UNEST checkpoint is already available in `pretrained/renal_unest`. On a fresh installation, use the existing downloader:
+
+```bash
+python -m scripts.download_renal_unest --help
+```
+
+Checkpoint SHA-256: `8928e88771d31945c51d1b302a8448825e6f9861a543a6e1023acb9576840962`. Loading verifies the complete official network strictly, then retains its encoder. The bundle documents ImageVU RenalSeg training data; patient-level overlap cannot independently be established from its public provenance. No KiTS pathology-label pretraining is claimed.
+
+For an interrupted suite, use the identical configuration:
+
+```bash
+python -m scripts.train_updated --config configs/updated_four_task.yaml --resume
+```
+
+Completed fits are retained; the latest optimizer/model/RNG state resumes incomplete fits. Configuration and clinical/split hashes must match. Never start a second process against the same run. Stop the active process before resuming. Changing labels, preprocessing, folds, loss or training budget requires a new output directory/run configuration.
+
+## Preprocessing and QC
+
+The pipeline checks canonical patient IDs, original arterial/SEG identity for recovered cache pairs, image/mask dimensions, affine geometry, spacing, mask labels, intensity plausibility and tumor coverage. Volumes are canonicalized, resampled to 2 mm, cropped around tumor with 25 mm margins, fitted to 96³, clipped to −175 to 250 HU, normalized, and cached as two channels: CT and a binary tumor mask. Large crops may require isotropic downscaling; per-case effective spacing and geometry are recorded. Source-grid or final-grid border-touching tumors fail eligibility.
+
+KiTS-00015 contains sparse constant −10240 HU background. Its exception is allowed only after normal intensity QC fails, only for border-connected voxels outside kidney/tumor masks, and only if replacing them with air in a QC view leaves the windowed model input exactly unchanged. Original imaging is untouched. Ordinary scans that pass standard QC do not receive this exception. `prepare_updated --refresh` retries failed cases while reusing passing caches whose source size/timestamps match; it regenerates folds and must be used **before** training, not during a run.
+
+Three deterministic realistic augmentation views plus an unmodified view are shared between both architectures. Augmentation applies only to training patients; masks use nearest-neighbor interpolation and transforms that truncate/lose tumor are rejected. Validation/test use view zero only.
+
+## Models and experiment design
+
+- `resnet18`: shared 3D residual encoder with blocks [2,2,2,2], widths 64/128/256/512, group normalization and four heads. CT and tumor mask are encoder input channels. It is newly trained; it is not the old run's small CNN.
+- `unest_frozen`: verified pretrained hierarchical renal UNEST encoder, frozen in evaluation mode. Native one-channel CT input is preserved; the separate tumor mask guides fractional tumor/context/global feature pooling at two scales (1,920 features). Four trainable heads use matched clinical fusion. This preserves checkpoint compatibility rather than modifying its first layer.
+
+Default loss is square-root inverse-frequency weighted cross-entropy, with weights fitted from valid training labels only. Missing labels contribute zero to their endpoint. Loss normalization uses valid patient counts across each accumulation window, including partial batches. Four task weights are initially one. Focal loss (`loss: focal`, gamma 1.5) and task weights are configurable for subsequent prespecified comparisons; they are not claimed optimized by this run. AdamW uses LR 1e-4 for ResNet18 and 3e-4 for frozen heads, decay 1e-4, dropout 0.2, batch two accumulated twice, maximum 50 epochs, patience ten. Selection uses validation mean task macro-F1, with validation log-loss as tie breaker; outer-test results never select epochs.
+
+Five fixed patient folds use iterative stratification of observed/missing task labels. For outer fold f, the next fold validates and three train. Each patient receives exactly one outer-test prediction per experiment. The 95-fit queue contains:
+
+| Experiment | Fold fits |
+|---|---:|
+| Primary joint model and four matched single-task controls, both backbones | 50 |
+| Clinical-only joint baseline | 5 |
+| No smoking, no explicit mask, imaging only, exploratory postoperative ischemia; both backbones | 40 |
+
+This is **95 model fits over five folds**, not 95-fold cross-validation. Identical preprocessing, patients, head design, augmentation views, maximum epochs and selection rules provide controlled comparisons, but frozen versus trainable encoders differ in optimization, pretraining and capacity. Full CPU execution can be lengthy. Actual timings and resources are recorded, and no final results are claimed before completion.
+
+The no-mask arm removes the ResNet mask channel or replaces UNEST regional pooling with global pooling. Both still use tumor-centered crops: this tests explicit mask guidance, not independence from segmentation. Imaging-only omits all clinical features; no-smoking retains the other preoperative variables. Multitask-minus-single-task comparisons assess sharing; postoperative ischemia remains exploratory and cannot support a preoperative deployment claim.
+
+## Status, results and explanations
+
+Current suite status: `outputs/updated_four_task/runs/updated_four_task_01/status.json`.
+Console log for the launched background process: `logs/updated_four_task_01_console.log`; PID: `logs/updated_four_task_01.pid`. Keep the computer awake while executing long runs.
+
+- Cohort: `dataset_manifest.csv`, `splits.csv`, `dataset_summary.json`, `dataset_report.md`, `clinical_feature_audit.csv`, `label_applicability_audit.csv`, `imaging_qc_details.json`, `qc_visualizations/` under the new output root.
+- Reproducibility: configuration/environment, patient splits, clinical/split/checkpoint hashes, strict loading audit and historical comparison hashes.
+- Per fit: `best_model.pt`, `last_model.pt`, fold-fitted transforms, `training_metrics.csv`, curves, `test/metrics.json`, predictions, confusion matrices and ROC/PR plots. `completion.json` certifies that fit finished.
+- Aggregate report: `runs/updated_four_task_01/research_report.md`; tables include only groups with all five completed folds. `performance_summary.csv`, `per_class_metrics.csv`, `fold_metrics.csv`, `cv_summary.csv` (fold count/mean/SD), `model_comparison.csv`, `feature_ablation_comparison.csv` and historical descriptive differences update as groups complete.
+- Metrics: macro-F1, balanced accuracy, per-class precision/recall, AUROC, AUPRC, sensitivity/specificity, calibration and log-loss. Grade/necrosis use valid labels only. Patient bootstrap intervals and paired differences are generated at final completion; these hold fitted models fixed and omit training variability. Endpoints/ablations are exploratory without multiplicity correction.
+- Grad-CAM: after primary fold zero, each backbone generates model-grid maps and overlays for an actual test case, with tumor/boundary/kidney attention fractions and physician-review status pending. Failures are explicitly recorded. Attention maps alone cannot establish feature relevance or causation.
+
+Refresh a report manually:
+
+```bash
+python -m scripts.report_updated
+# Once appropriate, recompute patient bootstrap intervals:
+python -m scripts.report_updated --bootstrap
+```
+
+New-image inference accepts trusted project checkpoints, a CT/segmentation pair and a JSON dictionary of clinical features:
+
+```bash
+python -m scripts.infer_updated --help
+```
+
+Grade predictions are conditional on clear-cell/papillary histology and suppressed when supplied or predicted subtype is chromophobe. Model probabilities are research outputs, not clinically validated decisions.
+
+The prior and updated cohorts, subtype classes and stage definitions differ, so historical absolute differences are descriptive. Improvement cannot be causally assigned to label refinement or architecture. Choosing partial versus radical nephrectomy requires separate clinical utility validation, renal function/anatomy/comorbidity data and external/prospective assessment.

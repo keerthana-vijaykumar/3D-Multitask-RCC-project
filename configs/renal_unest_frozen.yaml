@@ -1,0 +1,64 @@
+{
+  "seed": 2026,
+  "cohort_dir": "outputs",
+  "clinical_path": "C4KC-KiTS_Clinical-Data_Version-1 (1).csv",
+  "bundle": "pretrained/renal_unest",
+  "run_root": "outputs/probes",
+  "feature_cache": "outputs/frozen_unest_features",
+  "log_dir": "logs",
+  "cpu_threads": 2,
+  "modes": [
+    "microbatch_mean",
+    "fixed_mean"
+  ],
+  "preprocessing": {
+    "spacing": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "roi_shape": [
+      96,
+      96,
+      96
+    ],
+    "margin_mm": [
+      25,
+      25,
+      25
+    ],
+    "hu_clip": [
+      -175,
+      250
+    ],
+    "tumor_label": 2,
+    "allowed_labels": [
+      0,
+      1,
+      2
+    ]
+  },
+  "training": {
+    "folds": 5,
+    "epochs": 50,
+    "batch_size": 2,
+    "accumulation_steps": 2,
+    "learning_rate": 0.0003,
+    "weight_decay": 0.0001,
+    "dropout": 0.2,
+    "patience": 12,
+    "task_weights": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "bootstrap_samples": 1000
+  },
+  "qc": {
+    "min_slices": 8,
+    "min_tumor_ml": 0.01,
+    "max_tumor_ml": 5000,
+    "min_body_overlap": 0.9,
+    "visualize_examples": 5
+  }
+}

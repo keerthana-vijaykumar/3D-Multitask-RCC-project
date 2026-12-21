@@ -1,0 +1,81 @@
+{
+  "seed": 2026,
+  "clinical_path": "clinical/C4KC-KiTS_Clinical-Data-updated.csv",
+  "source_metadata": "outputs/updated_four_task/source_documentation/kits.json",
+  "previous_manifest": "outputs/dataset_manifest.csv",
+  "output_dir": "outputs/updated_four_task",
+  "nifti_root": "data/kits19",
+  "dicom_root": "data/manifest-1592488683281/C4KC-KiTS",
+  "bundle": "pretrained/renal_unest",
+  "cpu_threads": 2,
+  "train_views": 3,
+  "preprocessing": {
+    "spacing": [
+      2.0,
+      2.0,
+      2.0
+    ],
+    "roi_shape": [
+      96,
+      96,
+      96
+    ],
+    "margin_mm": [
+      25,
+      25,
+      25
+    ],
+    "hu_clip": [
+      -175,
+      250
+    ],
+    "tumor_label": 2,
+    "allowed_labels": [
+      0,
+      1,
+      2
+    ]
+  },
+  "qc": {
+    "min_slices": 8,
+    "min_tumor_ml": 0.01,
+    "max_tumor_ml": 5000,
+    "min_body_overlap": 0.9,
+    "visualize_examples": 3
+  },
+  "training": {
+    "folds": 5,
+    "epochs": 50,
+    "patience": 10,
+    "batch_size": 2,
+    "accumulation_steps": 2,
+    "learning_rate": 0.0001,
+    "head_learning_rate": 0.0003,
+    "weight_decay": 0.0001,
+    "dropout": 0.2,
+    "loss": "weighted_ce",
+    "focal_gamma": 1.5,
+    "class_weight_power": 0.5,
+    "class_weight_cap": 5.0,
+    "task_weights": {
+      "subtype": 1.0,
+      "grade": 1.0,
+      "necrosis": 1.0,
+      "stage": 1.0
+    },
+    "amp": true,
+    "bootstrap_samples": 1000
+  },
+  "run_id": "updated_four_task_01",
+  "variants": [
+    "primary",
+    "no_smoking",
+    "no_mask",
+    "imaging_only",
+    "postoperative_ischemia"
+  ],
+  "models": [
+    "unest_frozen",
+    "resnet18"
+  ]
+}
