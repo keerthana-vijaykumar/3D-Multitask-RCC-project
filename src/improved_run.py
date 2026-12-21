@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .improved_models import check_inputs, nested_predictions
+from .improved_models import check_inputs, coefficients, final_model, macro_auroc, nested_predictions
 from .metrics import bootstrap
 from .tumor_features import FEATURES, feature_table
 from .updated_data import CLASSES, TASKS
@@ -22,6 +22,8 @@ LOG = logging.getLogger('renal_improved')
 METRICS = ['auroc', 'macro_f1', 'balanced_accuracy']
 COMPARE_WITH = ['unest_frozen', 'resnet18', 'clinical_only']
 SECTION_TITLE = '## G. Improved stage (per-task models; old vs new)'
+VERDICT_TITLE = '## Final verdict: original vs improved'
+FINAL_MODELS = 'final_models/improved_models.joblib'
 
 
 def load_config(path) -> dict:
@@ -134,16 +136,19 @@ def run_improved(improved: dict, original: dict, no_unest: bool = False, tumor_t
     write_json(out / 'decisions.json', {'decisions': decisions, 'originals_compared': sorted(originals),
                'unest_used': not no_unest, 'max_metric_drop': comparison.get('max_metric_drop', 0.01),
                'note': 'Inner-CV selection only; outer folds evaluated once. No threshold tuning.'})
-    (out / 'summary.md').write_text('\n\n'.join(report_section(out)) + '\n')
+    save_figures(out, labels, probabilities, originals)
+    save_importance(out, frame, improved.get('models', {}))
+    save_final_models(out, frame, improved, original, no_unest, decisions, seed)
+    (out / 'summary.md').write_text('\n\n'.join(verdict_section(out) + report_section(out)) + '\n')
     LOG.info('IMPROVED decisions %s', {t: d['decision'] for t, d in decisions.items()})
     return decisions
 
 
 def _table(frame: pd.DataFrame) -> str:
     def cell(x):
-        if isinstance(x, float):
-            return '' if np.isnan(x) else f'{x:.3f}'
-        return str(x)
+        if x is None or (isinstance(x, float) and np.isnan(x)):
+            return ''
+        return f'{x:.3f}' if isinstance(x, float) else str(x)
     return '\n'.join(['| ' + ' | '.join(frame.columns) + ' |', '|' + '---|' * len(frame.columns),
                       *['| ' + ' | '.join(cell(v) for v in row) + ' |' for row in frame.itertuples(index=False)]])
 
@@ -190,3 +195,166 @@ def run_improved_stage(original: dict, improved_config_path='configs/improved.ya
     decisions = run_improved(improved, original, no_unest=no_unest)
     generate_updated_report(original, run, bootstrap=False, improved_dir=improved['output_dir'])
     return decisions
+
+
+def _roc_points(y: np.ndarray, probabilities: np.ndarray, classes: list[str]):
+    """ROC for the positive class (binary) or the macro-averaged one-vs-rest ROC (multiclass)."""
+    from sklearn.metrics import roc_curve
+    if len(classes) == 2:
+        fpr, tpr, _ = roc_curve(y == 1, probabilities[:, 1])
+        return fpr, tpr
+    grid = np.linspace(0, 1, 201)
+    curves = []
+    for c in range(len(classes)):
+        if 0 < (y == c).sum() < len(y):
+            fpr, tpr, _ = roc_curve(y == c, probabilities[:, c])
+            curves.append(np.interp(grid, fpr, tpr))
+    return grid, np.mean(curves, axis=0)
+
+
+def save_figures(out: Path, labels: np.ndarray, probabilities: dict, originals: dict) -> None:
+    """Per task: the evaluator's ROC/PR/calibration curves and confusion matrix for the new model,
+    plus one ROC plot with the new model and every finished original model."""
+    import matplotlib.pyplot as plt
+    from .evaluator import figures
+    for task in TASKS:
+        valid = labels[:, TASKS.index(task)] >= 0
+        y = labels[valid, TASKS.index(task)]
+        directory = out / 'figures' / task
+        figures(y, probabilities[task][valid], CLASSES[task], directory)
+        fig, ax = plt.subplots(figsize=(5.5, 5))
+        models = {'improved (new)': probabilities[task], **{f'{k} (original)': v[2][task] for k, v in originals.items()}}
+        for name, p in models.items():
+            fpr, tpr = _roc_points(y, p[valid], CLASSES[task])
+            ax.plot(fpr, tpr, lw=2.2 if name.startswith('improved') else 1.4,
+                    label=f'{name}  AUROC {macro_auroc(y, p[valid]):.3f}')
+        ax.plot([0, 1], [0, 1], 'k:', lw=1)
+        kind = 'positive class' if len(CLASSES[task]) == 2 else 'macro-average one-vs-rest'
+        ax.set(xlabel='False positive rate', ylabel='Sensitivity', title=f'{task}: old vs new ROC ({kind}), n={len(y)}')
+        ax.legend(fontsize=7, loc='lower right')
+        fig.tight_layout()
+        fig.savefig(directory / 'roc_old_vs_new.png', dpi=130)
+        plt.close(fig)
+
+
+def save_importance(out: Path, frame: pd.DataFrame, config: dict, top: int = 15) -> None:
+    """Per task: CSV and bar chart of the largest clinical + tumor weights, averaged over outer folds."""
+    import matplotlib.pyplot as plt
+    directory = out / 'importance'
+    directory.mkdir(parents=True, exist_ok=True)
+    note = ('Standardized logistic-regression weights of the clinical + tumor model, averaged over outer folds. '
+            'Associations in this cohort, not causes.')
+    for task in TASKS:
+        table = coefficients(frame, task, config)
+        table['note'] = note
+        table.to_csv(directory / f'{task}_importance.csv', index=False)
+        if len(CLASSES[task]) == 2:
+            shown = table.nlargest(top, 'abs_mean').iloc[::-1]
+            values, xlabel = shown.mean_weight, f'mean weight (+ favours {CLASSES[task][1]})'
+            errors = shown.sd_over_folds.fillna(0)
+        else:
+            shown = table.groupby(['feature', 'kind']).abs_mean.mean().reset_index().nlargest(top, 'abs_mean').iloc[::-1]
+            values, xlabel, errors = shown.abs_mean, 'mean |weight| over classes', None
+        fig, ax = plt.subplots(figsize=(7, 0.35 * len(shown) + 1.6))
+        colours = np.where(shown.kind.eq('tumor'), '#1f77b4', '#7f7f7f')
+        ax.barh([f.removeprefix('tf_') for f in shown.feature], values, xerr=errors, color=colours)
+        ax.axvline(0, color='k', lw=.8)
+        ax.set(xlabel=xlabel, title=f'{task}: largest weights (blue = tumor, grey = clinical)')
+        fig.text(.01, .01, 'Associations, not causes.', fontsize=7)
+        fig.tight_layout(rect=(0, .03, 1, 1))
+        fig.savefig(directory / f'{task}_importance.png', dpi=130)
+        plt.close(fig)
+
+
+def save_final_models(out: Path, frame: pd.DataFrame, improved: dict, original: dict, no_unest: bool,
+                      decisions: dict, seed: int) -> Path:
+    """Refit the CV-chosen model per task on all labelled patients and save it with its transforms."""
+    import joblib
+    import sklearn
+    models = {task: final_model(frame, task, improved.get('models', {}), seed) for task in TASKS}
+    bundle = {'models': models, 'unest_used': not no_unest, 'decisions': decisions,
+              'tumor_features': {**improved.get('tumor_features', {}), 'tumor_label': original['preprocessing']['tumor_label']},
+              'unest': improved.get('unest', {}),
+              'original': {k: original[k] for k in ('preprocessing', 'qc', 'bundle')},
+              'sklearn_version': sklearn.__version__}
+    path = out / FINAL_MODELS
+    path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, path)
+    write_json(path.with_name('final_models.json'), {
+        'tasks': {t: {'chosen': m['chosen'], 'cv_auroc': m['cv_auroc'], 'train_n': m['train_n']} for t, m in models.items()},
+        'selection': 'repeated stratified CV over all labelled patients; outer-fold scores not used',
+        'unest_used': not no_unest, 'sklearn_version': sklearn.__version__})
+    return path
+
+
+def verdict(improved_dir) -> tuple[pd.DataFrame | None, str]:
+    """Per-task verdict table and one overall sentence (or a 'No verdict yet' message).
+
+    The best original model per task is the finished original with the highest
+    out-of-fold AUROC. A side wins only if the 95% CI of the AUROC difference
+    excludes 0; otherwise the task is too close to call. Missing results are
+    reported as missing, never filled in.
+    """
+    improved_dir = Path(improved_dir)
+    path = improved_dir / 'comparison.csv'
+    if not path.exists():
+        return None, f'No verdict yet: the improved stage has not been run (no results in {improved_dir}).'
+    rows = pd.read_csv(path)
+    table = []
+    for task in TASKS:
+        auroc = rows.loc[rows.task.eq(task) & rows.metric.eq('auroc')].dropna(subset=['original_value'])
+        if not len(auroc):
+            table.append({'task': task, 'winner': 'No verdict yet: no finished original model for this task'})
+            continue
+        best = auroc.sort_values('original_value', ascending=False).iloc[0]
+        f1 = rows.loc[rows.task.eq(task) & rows.metric.eq('macro_f1') & rows.original.eq(best.original)].iloc[0]
+        entry = {'task': task, 'best original': best.original, 'original AUROC': best.original_value,
+                 'new AUROC': best.improved_value, 'AUROC new - old (95% CI)': _with_ci(best),
+                 'original macro-F1': f1.original_value, 'new macro-F1': f1.improved_value,
+                 'macro-F1 new - old (95% CI)': _with_ci(f1)}
+        if pd.isna(best.improved_value):
+            entry['winner'] = 'No verdict yet: the new model has no AUROC for this task'
+        elif pd.isna(best.ci_lower) or pd.isna(best.ci_upper):
+            entry['winner'] = 'No verdict yet: no confidence interval for the AUROC difference'
+        elif best.ci_lower > 0:
+            entry['winner'] = 'New is better'
+        elif best.ci_upper < 0:
+            entry['winner'] = 'Original is better'
+        else:
+            ahead = 'new' if best.difference > 0 else 'original' if best.difference < 0 else 'neither'
+            entry['winner'] = f'Too close to call ({ahead} slightly ahead)' if ahead != 'neither' else 'Too close to call (tied)'
+        table.append(entry)
+    frame = pd.DataFrame(table)
+    decided = frame.loc[~frame.winner.str.startswith('No verdict')]
+    if not len(decided):
+        return frame, 'No verdict yet: no task has finished results for both models.'
+    new_wins = int(decided.winner.eq('New is better').sum())
+    old_wins = int(decided.winner.eq('Original is better').sum())
+    close = len(decided) - new_wins - old_wins
+    missing = [t for t in frame.loc[frame.winner.str.startswith('No verdict')].task]
+    sentence = (f'Overall, the new model won {new_wins} of {len(decided)} tasks and the original won {old_wins}; '
+                f'{close} {"was" if close == 1 else "were"} too close to call. Average AUROC: new '
+                f'{decided["new AUROC"].mean():.3f}, best original {decided["original AUROC"].mean():.3f}.')
+    if missing:
+        sentence += f' No verdict yet for: {", ".join(missing)}.'
+    return frame, sentence
+
+
+def _with_ci(row) -> str:
+    if pd.isna(row.difference):
+        return ''
+    ci = f' ({row.ci_lower:+.3f} to {row.ci_upper:+.3f})' if pd.notna(row.ci_lower) and pd.notna(row.ci_upper) else ' (no CI)'
+    return f'{row.difference:+.3f}{ci}'
+
+
+def verdict_section(improved_dir) -> list[str]:
+    """Markdown blocks for the top of the research report."""
+    frame, sentence = verdict(improved_dir)
+    blocks = [VERDICT_TITLE]
+    if frame is not None:
+        blocks.append(_table(frame))
+    blocks += [sentence,
+               'A side wins a task only when the 95% paired-bootstrap CI of its AUROC difference excludes 0. '
+               '"Best original" is the finished original model with the highest out-of-fold AUROC for that task. '
+               'Section G lists every comparison and the stricter model-to-use rule.']
+    return blocks

@@ -10,8 +10,9 @@ import torch
 from torch.nn import functional as F
 
 from src.improved_features import _window, extract_unest_features, pooled_features, tile_origins
-from src.improved_models import build, check_inputs, macro_auroc, nested_predictions
-from src.improved_run import SECTION_TITLE, decide, report_section, run_improved
+from src.improved_models import (build, check_inputs, choose, coefficients, final_model, inner_scores, macro_auroc,
+                                  nested_predictions, predict_members)
+from src.improved_run import FINAL_MODELS, SECTION_TITLE, VERDICT_TITLE, decide, report_section, run_improved, verdict
 from src.tumor_features import FEATURES, resample_pair, tumor_features
 from src.updated_data import TASKS, balanced_folds, clinical_labels, label_counts
 from src.updated_report import generate_updated_report
@@ -21,11 +22,11 @@ from tests.synthetic_clinical import write_synthetic_clinical
 RADIUS = 15.0
 
 
-def phantom(spacing, radius=RADIUS, field=90.0):
+def phantom(spacing, radius=RADIUS, field=90.0, noise=0.0, offset=(0, 0, 0)):
     """Sphere tumor (80 HU rim, 0 HU core r<8 mm) touching a kidney block, in fat (-100 HU)."""
     spacing = np.asarray(spacing, float)
     n = np.round(field / spacing).astype(int)
-    centre = (n - 1) / 2 * spacing
+    centre = (n - 1) / 2 * spacing + np.asarray(offset, float)
     grid = np.stack(np.meshgrid(*[np.arange(k) * s for k, s in zip(n, spacing)], indexing='ij'), -1) - centre
     r = np.linalg.norm(grid, axis=-1)
     labels = np.zeros(n, np.uint8)
@@ -35,6 +36,8 @@ def phantom(spacing, radius=RADIUS, field=90.0):
     labels[kidney], ct[kidney] = 1, 150
     labels[r <= radius], ct[r <= radius] = 2, 80
     ct[r <= 8] = 0
+    if noise:
+        ct += np.random.default_rng(0).normal(0, noise, ct.shape).astype(np.float32)
     affine = np.diag([*spacing, 1.])
     return nib.Nifti1Image(ct, affine), nib.Nifti1Image(labels, affine)
 
@@ -226,6 +229,85 @@ class DecisionTests(unittest.TestCase):
                          'keep original')
 
 
+class ImportanceAndFinalModelTests(unittest.TestCase):
+    config = {'inner_folds': 3, 'inner_repeats': 2}
+
+    def test_planted_tumor_measurement_has_largest_weight(self):
+        frame = model_frame(signal='tf_low_hu_fraction')
+        table = coefficients(frame, 'necrosis', self.config)
+        top = table.sort_values('abs_mean', ascending=False).iloc[0]
+        self.assertEqual(top.feature, 'tf_low_hu_fraction')
+        self.assertGreater(top.mean_weight, 0)  # more low-HU tissue -> necrosis present
+        self.assertEqual(top.folds, 5)
+        self.assertEqual(top.kind, 'tumor')
+        self.assertIn('age_at_nephrectomy', set(table.feature))
+        subtype = coefficients(frame, 'subtype', self.config)
+        self.assertEqual(set(subtype['class']), {'clear_cell_rcc', 'papillary', 'chromophobe'})
+
+    def test_final_model_chosen_by_cv_without_outer_folds(self):
+        frame = model_frame(signal='tf_low_hu_fraction')
+        model = final_model(frame, 'necrosis', self.config, seed=4)
+        expected = choose(inner_scores(frame, frame.necrosis.to_numpy(), 'necrosis',
+                                       list(model['cv_auroc']), self.config, 4), .02)
+        self.assertEqual(model['chosen'], expected)
+        self.assertIn('tumor', model['chosen'])
+        self.assertEqual(model['train_n'], len(frame))
+        moved = frame.assign(fold=np.random.default_rng(2).permutation(frame.fold.to_numpy()))
+        again = final_model(moved, 'necrosis', self.config, seed=4)
+        self.assertEqual(again['chosen'], model['chosen'])
+        np.testing.assert_allclose(predict_members(again['members'], frame, 'necrosis'),
+                                   predict_members(model['members'], frame, 'necrosis'))
+        grade = final_model(frame, 'grade', self.config, seed=4)
+        self.assertEqual(grade['train_n'], int((frame.grade >= 0).sum()))  # masked labels excluded
+
+
+def write_comparison(directory: Path, rows: list[dict]) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    full = []
+    for row in rows:
+        for metric in ['auroc', 'macro_f1', 'balanced_accuracy']:
+            full.append({**row, 'metric': metric, 'valid_n': 50} if metric == 'auroc' else
+                        {**row, 'metric': metric, 'original_value': .6, 'improved_value': .62, 'difference': .02,
+                         'ci_lower': -.05, 'ci_upper': .09, 'valid_n': 50})
+    columns = ['task', 'metric', 'original', 'original_value', 'improved_value', 'difference', 'ci_lower',
+               'ci_upper', 'valid_n']  # the header compare() always writes
+    pd.DataFrame(full, columns=columns).to_csv(directory / 'comparison.csv', index=False)
+
+
+class VerdictTests(unittest.TestCase):
+    def test_winner_needs_auroc_ci_excluding_zero(self):
+        def row(task, original, old, new, low, high):
+            return {'task': task, 'original': original, 'original_value': old, 'improved_value': new,
+                    'difference': new - old, 'ci_lower': low, 'ci_upper': high}
+        with tempfile.TemporaryDirectory() as tmp:
+            write_comparison(Path(tmp), [
+                row('subtype', 'unest_frozen', .70, .80, .03, .17), row('subtype', 'resnet18', .65, .80, .05, .25),
+                row('grade', 'unest_frozen', .75, .68, -.12, -.02),
+                row('necrosis', 'unest_frozen', .70, .72, -.04, .08)])
+            frame, sentence = verdict(tmp)
+        rows = frame.set_index('task')
+        self.assertEqual(rows.loc['subtype', 'best original'], 'unest_frozen')  # highest original AUROC
+        self.assertEqual(rows.loc['subtype', 'winner'], 'New is better')
+        self.assertEqual(rows.loc['grade', 'winner'], 'Original is better')
+        self.assertEqual(rows.loc['necrosis', 'winner'], 'Too close to call (new slightly ahead)')
+        self.assertTrue(rows.loc['stage', 'winner'].startswith('No verdict yet'))
+        self.assertTrue(pd.isna(rows.loc['stage', 'new AUROC']))  # missing scores stay missing
+        self.assertEqual(rows.loc['subtype', 'AUROC new - old (95% CI)'], '+0.100 (+0.030 to +0.170)')
+        self.assertIn('new model won 1 of 3 tasks and the original won 1; 1 was too close to call', sentence)
+        self.assertIn(f'new {np.mean([.80, .68, .72]):.3f}, best original {np.mean([.70, .75, .70]):.3f}', sentence)
+        self.assertIn('No verdict yet for: stage', sentence)
+
+    def test_no_verdict_without_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            frame, sentence = verdict(Path(tmp) / 'missing')
+            self.assertIsNone(frame)
+            self.assertTrue(sentence.startswith('No verdict yet'))
+            write_comparison(Path(tmp) / 'empty', [])
+            frame, sentence = verdict(Path(tmp) / 'empty')
+            self.assertTrue(frame.winner.str.startswith('No verdict yet').all())
+            self.assertTrue(sentence.startswith('No verdict yet'))
+
+
 def tree_digest(root: Path, skip=()) -> dict:
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(root.rglob('*')) if p.is_file() and not any(s in p.parts for s in skip)}
@@ -372,6 +454,116 @@ class PipelineIntegrationTests(unittest.TestCase):
         model_files = [k for k in before if '/fold_' in k]
         self.assertTrue(model_files)
         self.assertEqual({k: before[k] for k in model_files}, {k: after[k] for k in model_files})
+
+    def test_plots_importance_and_saved_models(self):
+        import joblib
+        out = Path(self.tmp.name) / 'improved_outputs'
+        unest = (self.records.patient_id.tolist(), np.random.default_rng(1).normal(size=(len(self.records), 40)))
+        run_improved({**self.improved, 'output_dir': str(out)}, self.config, tumor_table=self.tumor, unest=unest)
+        for task in TASKS:
+            for name in ['curves.png', 'confusion_matrix.png', 'roc_old_vs_new.png']:
+                self.assertGreater((out / 'figures' / task / name).stat().st_size, 1000, (task, name))
+            table = pd.read_csv(out / 'importance' / f'{task}_importance.csv')
+            self.assertTrue(table.note.str.contains('not causes').all())
+            self.assertTrue(table.feature.str.startswith('tf_').any())
+            self.assertFalse(table.feature.str.startswith('unest_').any())
+            self.assertTrue((out / 'importance' / f'{task}_importance.png').exists())
+        bundle = joblib.load(out / FINAL_MODELS)
+        self.assertEqual(set(bundle['models']), set(TASKS))
+        selection = json.loads((out / 'final_models/final_models.json').read_text())
+        for task, model in bundle['models'].items():
+            self.assertEqual(selection['tasks'][task]['chosen'], model['chosen'])
+            for pipeline, columns in model['members']:
+                self.assertIn('prep', pipeline.named_steps)  # scalers / PCA saved inside each pipeline
+                check_inputs(columns)
+
+    def improved_models(self):
+        out = Path(self.tmp.name) / 'inference_models'
+        if not (out / FINAL_MODELS).exists():
+            run_improved({**self.improved, 'output_dir': str(out)}, self.config, no_unest=True, tumor_table=self.tumor)
+        return out / FINAL_MODELS
+
+    def patient_files(self, name, **phantom_args):
+        directory = Path(self.tmp.name) / name
+        directory.mkdir(exist_ok=True)
+        ct, mask = phantom((1, 1, 2), noise=5, **phantom_args)
+        nib.save(ct, directory / 'ct.nii.gz')
+        nib.save(mask, directory / 'mask.nii.gz')
+        (directory / 'clinical.json').write_text(json.dumps({'age_at_nephrectomy': 61, 'body_mass_index': 30.5,
+            'radiographic_size': 3.1, 'gender': 'female', 'smoking_history': 'never_smoked'}))
+        return [str(directory / f) for f in ['ct.nii.gz', 'mask.nii.gz', 'clinical.json']]
+
+    def test_improved_inference_on_new_patient(self):
+        from src.improved_infer import infer_improved
+        models = self.improved_models()
+        ct, mask, clinical = self.patient_files('patient')
+        result = infer_improved(str(models), ct, mask, clinical)
+        self.assertEqual(set(result['outcomes']), set(TASKS))
+        for task in ['subtype', 'necrosis', 'stage']:
+            self.assertAlmostEqual(sum(result['outcomes'][task]['probabilities'].values()), 1, places=6)
+            self.assertIn(result['outcomes'][task]['improved_stage_decision'], {'keep original', 'use improved'})
+        self.assertAlmostEqual(result['tumor_features']['volume_ml'], 4 / 3 * np.pi * RADIUS ** 3 / 1000, delta=1.5)
+        chromophobe = infer_improved(str(models), ct, mask, clinical, known_subtype='chromophobe')
+        self.assertIsNone(chromophobe['outcomes']['grade']['prediction'])
+        self.assertIsNone(chromophobe['outcomes']['grade']['probabilities'])
+        if result['outcomes']['subtype']['prediction'] != 'chromophobe':
+            self.assertIsNotNone(result['outcomes']['grade']['prediction'])
+
+    def test_improved_inference_applies_original_qc(self):
+        from src.improved_infer import infer_improved
+        models = self.improved_models()
+        ct, mask, clinical = self.patient_files('border', offset=(0, 0, 32))  # tumor runs off the scan
+        with self.assertRaisesRegex(ValueError, 'Tumor touches source border'):
+            infer_improved(str(models), ct, mask, clinical)
+        flat = Path(self.tmp.name) / 'flat'
+        flat.mkdir(exist_ok=True)
+        image = np.random.default_rng(1).normal(-100, 5, (60, 60, 6)).astype(np.float32)  # 6 slices < min_slices 8
+        labels = np.zeros(image.shape, np.uint8)
+        labels[25:35, 25:35, 2:4], image[25:35, 25:35, 2:4] = 2, 80  # tumor clear of every border
+        nib.save(nib.Nifti1Image(image, np.diag([1, 1, 5, 1.])), flat / 'ct.nii.gz')
+        nib.save(nib.Nifti1Image(labels, np.diag([1, 1, 5, 1.])), flat / 'mask.nii.gz')
+        with self.assertRaisesRegex(ValueError, 'INSUFFICIENT_SLICES'):
+            infer_improved(str(models), str(flat / 'ct.nii.gz'), str(flat / 'mask.nii.gz'), clinical)
+
+    def test_infer_script_unchanged_without_improved(self):
+        from scripts import infer_updated
+        base = ['--arterial', 'a.nii', '--segmentation', 's.nii', '--clinical', 'c.json']
+        with mock.patch.object(infer_updated, 'infer_updated', return_value={'ok': 1}) as original, \
+                mock.patch('src.improved_infer.infer_improved') as improved, mock.patch('builtins.print'):
+            infer_updated.main(['--checkpoint', 'm.pt', *base, '--known-subtype', 'papillary'])
+            original.assert_called_once_with('m.pt', 'a.nii', 's.nii', 'c.json', 'papillary')
+            improved.assert_not_called()
+        with mock.patch('sys.stderr'), self.assertRaises(SystemExit):
+            infer_updated.main(base)  # --checkpoint still required without --improved
+        with mock.patch.object(infer_updated, 'infer_updated') as original, \
+                mock.patch('src.improved_infer.infer_improved', return_value={'ok': 1}) as improved, \
+                mock.patch('builtins.print'):
+            infer_updated.main(['--improved', *base])
+            improved.assert_called_once_with('outputs/improved_01/final_models/improved_models.joblib',
+                                             'a.nii', 's.nii', 'c.json', None)
+            infer_updated.main([*base, '--improved', 'custom.joblib'])
+            self.assertEqual(improved.call_args.args[0], 'custom.joblib')
+            original.assert_not_called()
+
+    def test_verdict_at_top_of_report(self):
+        generate_updated_report(self.config, self.run_dir, improved_dir=Path(self.tmp.name) / 'never_run')
+        report = (self.run_dir / 'research_report.md').read_text()
+        lines = [line for line in report.split('\n') if line.strip()]
+        self.assertEqual(lines[1], VERDICT_TITLE)
+        self.assertIn('No verdict yet: the improved stage has not been run', report)
+        self.assertLess(report.index(VERDICT_TITLE), report.index('Status:'))
+        out = Path(self.tmp.name) / 'verdict_run'
+        run_improved({**self.improved, 'output_dir': str(out)}, self.config, no_unest=True, tumor_table=self.tumor)
+        generate_updated_report(self.config, self.run_dir, improved_dir=out)
+        report = (self.run_dir / 'research_report.md').read_text()
+        frame, sentence = verdict(out)
+        self.assertIn(sentence, report)
+        self.assertIn('Average AUROC', sentence)
+        for task in TASKS:
+            winner = frame.set_index('task').loc[task, 'winner']
+            self.assertIn(f'| {winner} |', report)
+            self.assertTrue(winner.startswith(('New is better', 'Original is better', 'Too close to call')))
+        self.assertLess(report.index(VERDICT_TITLE), report.index('## A.'))
 
 
 if __name__ == '__main__':

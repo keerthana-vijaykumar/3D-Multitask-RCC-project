@@ -57,6 +57,17 @@ def improved_section(improved_dir=None) -> list:
     except Exception as exc:  # never let the optional section break the original report
         return ['## G. Improved stage (per-task models; old vs new)',f'Improved section unavailable: {type(exc).__name__}: {exc}']
 
+def improved_verdict(improved_dir=None) -> list:
+    """Final-verdict blocks for the top of the report; never breaks the original report."""
+    if improved_dir is None:
+        config_path=Path('configs/improved.yaml')
+        improved_dir=json.loads(config_path.read_text())['output_dir'] if config_path.exists() else 'outputs/improved_01'
+    try:
+        from .improved_run import verdict_section
+        return verdict_section(improved_dir)
+    except Exception as exc:
+        return ['## Final verdict: original vs improved',f'No verdict yet: verdict unavailable ({type(exc).__name__}: {exc}).']
+
 def generate_updated_report(config,run: Path,bootstrap=False,improved_dir=None):
     """Write the research report; section G shows the improved stage from improved_dir (default: configs/improved.yaml)."""
     out=Path(config['output_dir']);summary=json.loads((out/'dataset_summary.json').read_text())
@@ -164,7 +175,7 @@ def generate_updated_report(config,run: Path,bootstrap=False,improved_dir=None):
     comparisontable=pd.read_csv(comparisonpath) if comparisonpath.exists() and comparisonpath.stat().st_size>2 else pd.DataFrame()
     if len(ablationtable):ablationtable=ablationtable.loc[ablationtable.metric.isin(['macro_f1','balanced_accuracy','auroc'])]
     if len(comparisontable):comparisontable=comparisontable.loc[comparisontable.metric.isin(['macro_f1','balanced_accuracy','auroc'])]
-    lines=['# Updated four-task renal tumor study',
+    lines=['# Updated four-task renal tumor study',*improved_verdict(improved_dir),
       f'Status: {completed}/{plan["planned_fold_runs"]} planned fold fits completed. Tables include only complete five-fold OOF groups. Unrun or incomplete experiments are not performance evidence.',
       '## A. Dataset and clinical definitions',f'Starting clinical N={summary["starting_patients"]}; selected three-subtype N={summary["subtype_selected_patients"]}; final imaging-QC-passed N={summary["modeling_patients"]}; excluded N={summary["excluded_patients"]}.',
       markdown_table(source_counts),

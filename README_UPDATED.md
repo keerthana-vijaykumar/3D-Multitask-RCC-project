@@ -102,7 +102,22 @@ python -m scripts.train_updated --improved-only --no-unest   # improved stage wi
 python -m scripts.run_improved [--no-unest]         # same as --improved-only, reading configs/improved.yaml
 ```
 
-Outputs in `outputs/improved_01`: `tumor_features.csv`, `unest_cache/`, `oof_predictions.json`, `model_selection.csv` (chosen model and inner-CV AUROC per task and fold), `comparison.csv`, `decisions.json` and `summary.md`. The research report gains section G with old versus new scores per task, 95% CIs and the model to use; until the improved stage has run it says so. If `outputs/improved_01` holds results from an earlier run, section G shows them until the stage is run again.
+Outputs in `outputs/improved_01`: `tumor_features.csv`, `unest_cache/`, `oof_predictions.json`, `model_selection.csv` (chosen model and inner-CV AUROC per task and fold), `comparison.csv`, `decisions.json` and `summary.md`, plus:
+
+- `figures/<task>/`: ROC/PR/calibration curves (`curves.png`) and `confusion_matrix.png` for the new model, made with the existing `src/evaluator.py` `figures` function, and `roc_old_vs_new.png` with the new model and every finished original model (positive-class ROC for binary tasks, macro-average one-vs-rest ROC for subtype).
+- `importance/<task>_importance.csv` and `.png`: the largest standardized weights of the clinical + tumor logistic regression, averaged over the outer folds (mean, SD over folds; per class for subtype). They show associations in this cohort, not causes.
+- `final_models/improved_models.joblib` and `final_models.json`: for new patients, each task's model is chosen by repeated stratified CV over all labelled patients (the outer-fold scores play no part), refit on all of them and saved with its imputers, scalers and PCA. The file is a pickle: load only trusted copies.
+
+Predict a new patient with the saved models; the same QC checks as the original inference run first, and grade is left blank when the subtype (given or predicted) is chromophobe. Without `--improved` the command is unchanged:
+
+```bash
+python -m scripts.infer_updated --improved --arterial CT.nii.gz --segmentation MASK.nii.gz --clinical patient.json
+python -m scripts.infer_updated --improved path/to/improved_models.joblib --arterial ... --segmentation ... --clinical ...
+```
+
+Each prediction also reports the chosen model and that task's section G decision (`keep original` or `use improved`).
+
+The research report now starts with a **final verdict** table: per task, the best finished original model (highest out-of-fold AUROC), the new model, AUROC and macro-F1 for both, and the new-minus-old differences with paired-bootstrap 95% CIs. "New is better" or "Original is better" is written only when the AUROC-difference CI excludes 0; otherwise "Too close to call" with the side that is slightly ahead. One sentence then gives the number of tasks each model won and the average AUROC of each. Tasks or models without finished results show "No verdict yet" and what is missing; no score is ever filled in. The research report gains section G with old versus new scores per task, 95% CIs and the model to use; until the improved stage has run it says so. If `outputs/improved_01` holds results from an earlier run, section G shows them until the stage is run again.
 
 UNEST tiling costs one encoder pass per tile (one for tumors up to about 64 mm with context, more for larger ones); use a GPU for the full cohort. No improved results are reported yet: this stage has only been tested on synthetic data.
 

@@ -80,16 +80,29 @@ def build(name: str, frame: pd.DataFrame, n_train: int, config: dict) -> tuple[P
     return Pipeline([('prep', prep), ('model', model)]), list(columns)
 
 
+def fit_members(name: str, train: pd.DataFrame, y: np.ndarray, config: dict) -> list[tuple[Pipeline, list[str]]]:
+    """Fitted (pipeline, input columns) for each base model of a candidate, on train only."""
+    members = []
+    for part in AVERAGES.get(name, (name,)):
+        pipeline, columns = build(part, train, len(train), config)
+        members.append((pipeline.fit(train[columns], y), columns))
+    return members
+
+
+def predict_members(members, test: pd.DataFrame, task: str) -> np.ndarray:
+    """Average class probabilities of fitted members; classes unseen in training get 0."""
+    outputs = []
+    for pipeline, columns in members:
+        probabilities = np.zeros((len(test), len(CLASSES[task])))
+        probabilities[:, pipeline.classes_] = pipeline.predict_proba(test[columns])
+        outputs.append(probabilities)
+    return np.mean(outputs, axis=0)
+
+
 def fit_predict(name: str, train: pd.DataFrame, y: np.ndarray, test: pd.DataFrame, task: str,
                 config: dict) -> np.ndarray:
     """Fit one base or averaged candidate on train only; class probabilities for test."""
-    if name in AVERAGES:
-        return np.mean([fit_predict(part, train, y, test, task, config) for part in AVERAGES[name]], axis=0)
-    pipeline, columns = build(name, train, len(train), config)
-    pipeline.fit(train[columns], y)
-    probabilities = np.zeros((len(test), len(CLASSES[task])))
-    probabilities[:, pipeline.classes_] = pipeline.predict_proba(test[columns])
-    return probabilities
+    return predict_members(fit_members(name, train, y, config), test, task)
 
 
 def macro_auroc(y: np.ndarray, probabilities: np.ndarray) -> float:
@@ -154,3 +167,49 @@ def nested_predictions(frame: pd.DataFrame, config: dict, seed: int, tasks=TASKS
             log.append({'task': task, 'fold': int(fold), 'chosen': chosen, 'train_n': int(train.sum()),
                         **{f'inner_auroc_{k}': v for k, v in scores.items()}})
     return probabilities, pd.DataFrame(log)
+
+
+def final_model(frame: pd.DataFrame, task: str, config: dict, seed: int) -> dict:
+    """Model for new patients: chosen by repeated CV over all labelled patients, refit on all of them.
+
+    The outer folds play no part here: the choice uses fresh stratified splits,
+    so no outer-fold score can influence it.
+    """
+    names = candidates(frame)
+    labels = frame[task].to_numpy(int)
+    observed = labels >= 0
+    scores = inner_scores(frame[observed], labels[observed], task, names, config, seed)
+    chosen = choose(scores, {**DEFAULTS, **config}['min_auroc_gain'])
+    members = fit_members(chosen, frame[observed], labels[observed], config)
+    return {'task': task, 'chosen': chosen, 'members': members, 'classes': CLASSES[task],
+            'cv_auroc': scores, 'train_n': int(observed.sum())}
+
+
+def coefficients(frame: pd.DataFrame, task: str, config: dict) -> pd.DataFrame:
+    """Standardized clinical + tumor logistic-regression weights, averaged over the outer folds.
+
+    Each outer fold refits the clinical + tumor model on its outer-training
+    patients. Inputs are standardized (numeric) or one-hot, so weights are on a
+    comparable scale. Weights describe associations in this cohort, not causes.
+    """
+    labels = frame[task].to_numpy(int)
+    rows = []
+    for fold in sorted(frame.fold.unique()):
+        train = (frame.fold != fold).to_numpy() & (labels >= 0)
+        (pipeline, _), = fit_members('clinical_tumor', frame[train], labels[train], config)
+        names = [n.split('__')[-1] for n in pipeline.named_steps['prep'].get_feature_names_out()]
+        weights = pipeline.named_steps['model'].coef_
+        classes = pipeline.named_steps['model'].classes_
+        if len(CLASSES[task]) == 2:  # one row of weights, toward the positive class
+            per_class = {CLASSES[task][1]: weights[0]}
+        else:
+            per_class = {CLASSES[task][c]: weights[i] for i, c in enumerate(classes)}
+        for label, values in per_class.items():
+            rows += [{'fold': int(fold), 'class': label, 'feature': n, 'weight': float(w)} for n, w in zip(names, values)]
+    long = pd.DataFrame(rows)
+    summary = long.groupby(['class', 'feature']).weight.agg(['mean', 'std', 'count']).reset_index()
+    summary['abs_mean'] = summary['mean'].abs()
+    summary['kind'] = np.where(summary.feature.str.startswith('tf_'), 'tumor', 'clinical')
+    summary.insert(0, 'task', task)
+    return summary.rename(columns={'mean': 'mean_weight', 'std': 'sd_over_folds', 'count': 'folds'}) \
+        .sort_values(['class', 'abs_mean'], ascending=[True, False]).reset_index(drop=True)
