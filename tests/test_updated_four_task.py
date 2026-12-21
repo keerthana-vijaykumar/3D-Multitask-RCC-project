@@ -10,12 +10,37 @@ from src.updated_models import FourTaskModel,masked_loss,training_class_weights,
 from src.updated_train import fit_updated
 from src.updated_report import aggregate_updated
 from src.updated_data import CLASSES
+from tests.synthetic_clinical import REAL_CLINICAL_PATH,SUBTYPE_COUNTS,BENIGN_COUNT,MISSING_NECROSIS_COUNT,write_synthetic_clinical
+
+HAVE_REAL_CLINICAL=Path(REAL_CLINICAL_PATH).exists()
 
 class UpdatedTests(unittest.TestCase):
+    """Uses the real clinical CSV when present, otherwise a synthetic fixture."""
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture_dir=tempfile.TemporaryDirectory()
+        cls.config=json.loads(Path('configs/updated_four_task.yaml').read_text())
+        if not HAVE_REAL_CLINICAL:
+            cls.config['clinical_path']=write_synthetic_clinical(Path(cls.fixture_dir.name)/'synthetic_clinical.csv')
+    @classmethod
+    def tearDownClass(cls):
+        cls.fixture_dir.cleanup()
     def setUp(self):
         torch.set_num_threads(2)
-        self.config=json.loads(Path('configs/updated_four_task.yaml').read_text())
+        self.config=copy.deepcopy(type(self).config)
         self.data=clinical_labels(self.config)
+    def test_label_coding_rules(self):
+        """Coding rules hold on whichever clinical table is loaded."""
+        benign=self.data.pathology_t_stage.eq('0')
+        self.assertTrue(self.data.loc[benign,['stage','necrosis']].eq(-1).all().all())
+        self.assertTrue(self.data.loc[self.data.tumor_histologic_subtype.eq('chromophobe'),'grade'].eq(-1).all())
+        self.assertFalse(self.data.loc[self.data.subtype<0,'tumor_histologic_subtype'].isin(CLASSES['subtype']).any())
+        if not HAVE_REAL_CLINICAL:
+            d=self.data.query('subtype >= 0')
+            self.assertEqual(d.subtype.value_counts().to_dict(),{i:SUBTYPE_COUNTS[n] for i,n in enumerate(CLASSES['subtype'])})
+            self.assertEqual(int(benign.sum()),BENIGN_COUNT)
+            self.assertEqual(int(d.necrosis.eq(-1).sum()),MISSING_NECROSIS_COUNT)
+    @unittest.skipUnless(HAVE_REAL_CLINICAL,f'real clinical CSV not present ({REAL_CLINICAL_PATH})')
     def test_clinical_applicability_and_counts(self):
         d=self.data.query('subtype >= 0')
         self.assertEqual(len(d),183)

@@ -1,2 +1,5 @@
 -r requirements.txt
-monai>=1.4,<1.7
+# monai 1.6.2 (latest release) uses torch.jit.interface, which torch 2.16 removed:
+# with torch 2.16 `import monai` fails and UNEST cannot load. monai needs torch>=2.8.
+torch>=2.8,<2.16
+monai==1.6.2

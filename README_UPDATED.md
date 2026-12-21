@@ -28,6 +28,12 @@ python -m scripts.prepare_updated --config configs/updated_four_task.yaml
 python -m scripts.train_updated --config configs/updated_four_task.yaml
 ```
 
+Use Python 3.11 or newer. `requirements-transfer.txt` pins `torch>=2.8,<2.16` with `monai==1.6.2`: torch 2.16 removed `torch.jit.interface`, which monai 1.6.2 still uses, so with torch 2.16 monai cannot be imported and UNEST cannot load.
+
+Tests run without the clinical CSV. When `clinical/C4KC-KiTS_Clinical-Data-updated.csv` is absent they use a synthetic, made-up clinical table (`tests/synthetic_clinical.py`) and skip the real-cohort count check; with the CSV present the real counts are checked too.
+
+`configs/multitask.yaml` and `configs/single_task.yaml` were removed: they were byte-identical copies of `configs/config.yaml` and nothing referenced them. Use `--config configs/config.yaml` instead.
+
 The `.yaml` configuration uses JSON syntax, a valid YAML subset. The primary CSV is copied into `clinical/C4KC-KiTS_Clinical-Data-updated.csv`; source data are not edited. CT/mask paths are resolved through the existing patient inventory. If moving machines, update the input paths in a **new** configuration before preparing data.
 
 The official renal UNEST checkpoint is already available in `pretrained/renal_unest`. On a fresh installation, use the existing downloader:
