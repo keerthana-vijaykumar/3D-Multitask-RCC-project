@@ -79,6 +79,33 @@ This is **95 model fits over five folds**, not 95-fold cross-validation. Identic
 
 The no-mask arm removes the ResNet mask channel or replaces UNEST regional pooling with global pooling. Both still use tumor-centered crops: this tests explicit mask guidance, not independence from segmentation. Imaging-only omits all clinical features; no-smoking retains the other preoperative variables. Multitask-minus-single-task comparisons assess sharing; postoperative ischemia remains exploratory and cannot support a preoperative deployment claim.
 
+## Improved stage
+
+After the original suite finishes, `scripts/train_updated.py` runs an improved stage automatically. It leaves the original models, checkpoints, predictions and cohort files untouched and writes only to `outputs/improved_01` (set in `configs/improved.yaml`; `configs/updated_four_task.yaml` is unchanged, so existing runs still resume).
+
+What it does, per task:
+
+- **Tumor features** (`src/tumor_features.py`) from the original CT and mask resampled to 1 mm: volume, maximum diameter, surface area, sphericity, elongation, flatness, kidney contact area and fraction, tumor share of the tumor-bearing kidney, HU mean/SD/percentiles/entropy, low-HU fraction, largest dark region, core-minus-rim HU, and HU and fraction of fat within 10 mm. The kidney label is read from the original mask.
+- **UNEST features at 1 mm** (`src/improved_features.py`): overlapping 96³ tiles cover the whole tumor plus 16 mm of context, so large tumors are never shrunk. Encoder features are pooled separately over the tumor and a 10 mm surrounding shell, with overlaps weighted once. Cached per patient; a failure stops the run and names the patient.
+- **Models** (`src/improved_models.py`): L2 logistic regression on (a) clinical features, (b) clinical + tumor features, (c) PCA-20 of the UNEST features, and averages of these. For every original outer fold, repeated stratified inner CV on the outer-training patients picks the model; clinical is kept unless another gains at least 0.02 inner AUROC. All imputation, scaling and PCA are fit on training patients only. Argmax predictions, no threshold tuning. `pathologic_size`, `malignant`, `ischemia_time` and all targets are refused as inputs.
+- **Comparison** (`src/improved_run.py`): out-of-fold AUROC, macro-F1 and balanced accuracy versus each finished original model (unest_frozen, resnet18, clinical_only; primary multitask) with paired patient-bootstrap 95% CIs. A task says **keep original** if any of these metrics drops more than 0.01 versus any original.
+
+Commands:
+
+```bash
+python -m pip install -r requirements-transfer.txt   # includes scikit-image for the tumor mesh
+python -m scripts.train_updated                     # original suite, then the improved stage
+python -m scripts.train_updated --resume            # resume the original suite, then the improved stage
+python -m scripts.train_updated --improved-only     # finished runs only: skip original training
+python -m scripts.train_updated --skip-improved     # original behaviour only
+python -m scripts.train_updated --improved-only --no-unest   # improved stage without UNEST tiles
+python -m scripts.run_improved [--no-unest]         # same as --improved-only, reading configs/improved.yaml
+```
+
+Outputs in `outputs/improved_01`: `tumor_features.csv`, `unest_cache/`, `oof_predictions.json`, `model_selection.csv` (chosen model and inner-CV AUROC per task and fold), `comparison.csv`, `decisions.json` and `summary.md`. The research report gains section G with old versus new scores per task, 95% CIs and the model to use; until the improved stage has run it says so. If `outputs/improved_01` holds results from an earlier run, section G shows them until the stage is run again.
+
+UNEST tiling costs one encoder pass per tile (one for tumors up to about 64 mm with context, more for larger ones); use a GPU for the full cohort. No improved results are reported yet: this stage has only been tested on synthetic data.
+
 ## Status, results and explanations
 
 Current suite status: `outputs/updated_four_task/runs/updated_four_task_01/status.json`.

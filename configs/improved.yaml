@@ -1,0 +1,36 @@
+{
+  "original_config": "configs/updated_four_task.yaml",
+  "output_dir": "outputs/improved_01",
+  "seed": 2026,
+  "tumor_features": {
+    "spacing_mm": 1.0,
+    "crop_margin_mm": 15,
+    "kidney_label": 1,
+    "low_hu_threshold": 30,
+    "rim_mm": 3,
+    "fat_shell_mm": 10,
+    "fat_hu": [-190, -30],
+    "entropy_bin_hu": 10,
+    "entropy_range_hu": [-200, 400]
+  },
+  "unest": {
+    "spacing_mm": 1.0,
+    "tile": 96,
+    "stride": 64,
+    "context_mm": 16,
+    "surround_mm": 10,
+    "crop_margin_mm": 40
+  },
+  "models": {
+    "C": 1.0,
+    "pca_components": 20,
+    "inner_folds": 5,
+    "inner_repeats": 3,
+    "min_auroc_gain": 0.02
+  },
+  "comparison": {
+    "compare_with": ["unest_frozen", "resnet18", "clinical_only"],
+    "max_metric_drop": 0.01,
+    "bootstrap_samples": 1000
+  }
+}

@@ -1,0 +1,192 @@
+"""Improved stage: tumor + 1 mm UNEST features, per-task nested models, paired comparison.
+
+Reads the finished updated four-task cohort and runs, never writes to them, and
+writes only to its own output directory (configs/improved.yaml).
+"""
+import json
+import logging
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .improved_models import check_inputs, nested_predictions
+from .metrics import bootstrap
+from .tumor_features import FEATURES, feature_table
+from .updated_data import CLASSES, TASKS
+from .updated_report import aggregate_updated
+from .updated_train import task_metrics
+from .utils import write_json
+
+LOG = logging.getLogger('renal_improved')
+METRICS = ['auroc', 'macro_f1', 'balanced_accuracy']
+COMPARE_WITH = ['unest_frozen', 'resnet18', 'clinical_only']
+SECTION_TITLE = '## G. Improved stage (per-task models; old vs new)'
+
+
+def load_config(path) -> dict:
+    return json.loads(Path(path).read_text())
+
+
+def output_directory(improved: dict, original: dict) -> Path:
+    """The improved output directory; refuses to share or nest with the original outputs."""
+    out = Path(improved['output_dir']).resolve()
+    original_out = Path(original['output_dir']).resolve()
+    if out == original_out or original_out in out.parents or out in original_out.parents:
+        raise ValueError(f'Improved output_dir {out} must be separate from the original outputs {original_out}')
+    return out
+
+
+def decide(rows: pd.DataFrame, max_drop: float) -> dict:
+    """Per task: 'use improved' only if no metric drops more than max_drop versus any original."""
+    decisions = {}
+    for task in TASKS:
+        task_rows = rows.loc[rows.task.eq(task)] if len(rows) else rows
+        if not len(task_rows):
+            decisions[task] = {'decision': 'keep original', 'reason': 'no finished original run to compare with'}
+            continue
+        drops = task_rows.loc[task_rows.difference < -max_drop]
+        if len(drops):
+            worst = drops.sort_values('difference').iloc[0]
+            decisions[task] = {'decision': 'keep original',
+                               'reason': f'{worst.metric} drops {worst.difference:+.3f} vs {worst.original}'}
+        elif task_rows.difference.isna().any():
+            decisions[task] = {'decision': 'keep original', 'reason': 'a metric is undefined'}
+        else:
+            decisions[task] = {'decision': 'use improved',
+                               'reason': f'no metric drops more than {max_drop} vs any original'}
+    return decisions
+
+
+def compare(improved, originals: dict, samples: int, seed: int) -> pd.DataFrame:
+    """Paired old-vs-new rows per original model, task and metric, with bootstrap 95% CIs."""
+    ids, labels, probabilities = improved
+    rows = []
+    for name, original in originals.items():
+        if original[0] != ids or not np.array_equal(original[1], labels):
+            raise ValueError(f'Improved and {name} predictions cover different patients or labels')
+        for task in TASKS:
+            valid = labels[:, TASKS.index(task)] >= 0
+            y = labels[valid, TASKS.index(task)]
+            new = task_metrics(labels, {task: probabilities[task]})[task]
+            old = task_metrics(labels, {task: original[2][task]})[task]
+            ci = bootstrap(y, probabilities[task][valid], original[2][task][valid], samples=samples, seed=seed) \
+                if samples else {}
+            for metric in METRICS:
+                a, b = new.get(metric), old.get(metric)
+                rows.append({'task': task, 'metric': metric, 'original': name, 'original_value': b,
+                             'improved_value': a, 'difference': a - b if a is not None and b is not None else np.nan,
+                             'ci_lower': ci.get(metric, {}).get('lower'), 'ci_upper': ci.get(metric, {}).get('upper'),
+                             'valid_n': int(valid.sum())})
+    return pd.DataFrame(rows, columns=['task', 'metric', 'original', 'original_value', 'improved_value',
+                                       'difference', 'ci_lower', 'ci_upper', 'valid_n'])
+
+
+def run_improved(improved: dict, original: dict, no_unest: bool = False, tumor_table=None, unest=None,
+                 encoder=None, loader=None) -> dict:
+    """Run the improved stage end to end and write its outputs. Returns the decisions."""
+    out = output_directory(improved, original)
+    out.mkdir(parents=True, exist_ok=True)
+    original_out = Path(original['output_dir'])
+    run = original_out / 'runs' / original['run_id']
+    records = pd.read_csv(original_out / 'dataset_manifest.csv').sort_values('patient_id').reset_index(drop=True)
+    seed = improved.get('seed', original['seed'])
+
+    if tumor_table is None:
+        path = out / 'tumor_features.csv'
+        if path.exists() and set(pd.read_csv(path).patient_id) == set(records.patient_id):
+            tumor_table = pd.read_csv(path)
+        else:
+            tumor_table = feature_table(records, {**improved.get('tumor_features', {}),
+                                                  'tumor_label': original['preprocessing']['tumor_label']}, loader)
+            tumor_table.to_csv(path, index=False)
+    tumor_table = tumor_table.set_index('patient_id').loc[records.patient_id, FEATURES]
+    frame = records.copy()
+    for column in FEATURES:
+        frame[f'tf_{column}'] = tumor_table[column].to_numpy(float)
+    if not no_unest:
+        if unest is None:
+            from .improved_features import extract_unest_features
+            unest = extract_unest_features(records, improved, original, out, encoder, loader)
+        ids, matrix = unest
+        if list(ids) != records.patient_id.tolist():
+            raise ValueError('UNEST features are not aligned with the cohort')
+        frame = pd.concat([frame, pd.DataFrame(matrix, columns=[f'unest_{i}' for i in range(matrix.shape[1])])], axis=1)
+
+    check_inputs([c for c in frame.columns if c.startswith(('tf_', 'unest_'))])
+    probabilities, selection = nested_predictions(frame, improved.get('models', {}), seed)
+    selection.to_csv(out / 'model_selection.csv', index=False)
+    ids = records.patient_id.tolist()
+    labels = records[TASKS].to_numpy(int)
+    write_json(out / 'oof_predictions.json', {'patient_ids': ids, 'labels': labels.tolist(), 'classes': CLASSES,
+               'tasks': TASKS, 'probabilities': {t: p.tolist() for t, p in probabilities.items()}})
+
+    comparison = improved.get('comparison', {})
+    folds = original['training']['folds']
+    originals = {}
+    for backbone in comparison.get('compare_with', COMPARE_WITH):
+        result = aggregate_updated(run / backbone / 'primary' / 'multitask', records, folds)
+        if result is not None:
+            originals[backbone] = result
+    rows = compare((ids, labels, probabilities), originals, comparison.get('bootstrap_samples', 1000), seed)
+    rows.to_csv(out / 'comparison.csv', index=False)
+    decisions = decide(rows, comparison.get('max_metric_drop', 0.01))
+    write_json(out / 'decisions.json', {'decisions': decisions, 'originals_compared': sorted(originals),
+               'unest_used': not no_unest, 'max_metric_drop': comparison.get('max_metric_drop', 0.01),
+               'note': 'Inner-CV selection only; outer folds evaluated once. No threshold tuning.'})
+    (out / 'summary.md').write_text('\n\n'.join(report_section(out)) + '\n')
+    LOG.info('IMPROVED decisions %s', {t: d['decision'] for t, d in decisions.items()})
+    return decisions
+
+
+def _table(frame: pd.DataFrame) -> str:
+    def cell(x):
+        if isinstance(x, float):
+            return '' if np.isnan(x) else f'{x:.3f}'
+        return str(x)
+    return '\n'.join(['| ' + ' | '.join(frame.columns) + ' |', '|' + '---|' * len(frame.columns),
+                      *['| ' + ' | '.join(cell(v) for v in row) + ' |' for row in frame.itertuples(index=False)]])
+
+
+def report_section(improved_dir) -> list[str]:
+    """Markdown blocks for the research report: old vs new per task, CIs and model to use."""
+    improved_dir = Path(improved_dir)
+    decisions_path = improved_dir / 'decisions.json'
+    if not decisions_path.exists() or not (improved_dir / 'comparison.csv').exists():
+        return [SECTION_TITLE, f'The improved stage has not been run (no results in {improved_dir}). '
+                'Run `python -m scripts.train_updated --improved-only` after the original runs finish.']
+    summary = json.loads(decisions_path.read_text())
+    rows = pd.read_csv(improved_dir / 'comparison.csv')
+    blocks = [SECTION_TITLE,
+              'Per-task L2 logistic regression on clinical features, 1 mm tumor features'
+              + (' and PCA-20 of tiled 1 mm UNEST features' if summary['unest_used'] else ' (UNEST not used: --no-unest)')
+              + ', with averages of these. The model for each task and outer fold is chosen by repeated inner CV on '
+              'outer-training patients only; clinical is kept unless another gains at least 0.02 inner AUROC. '
+              'Outer folds are the original ones, evaluated once. No threshold tuning.']
+    if not len(rows):
+        blocks.append('No finished original run was available to compare with, so the original models are kept.')
+    else:
+        rows['95% CI'] = [f'{lo:+.3f} to {hi:+.3f}' if pd.notna(lo) and pd.notna(hi) else ''
+                          for lo, hi in zip(rows.ci_lower, rows.ci_upper)]
+        shown = rows[['task', 'metric', 'original', 'original_value', 'improved_value', 'difference', '95% CI', 'valid_n']]
+        blocks.append(_table(shown.rename(columns={'original': 'original model', 'original_value': 'original',
+                                                   'improved_value': 'improved', 'difference': 'new - old'})))
+    choice = pd.DataFrame([{'task': t, 'model to use': d['decision'], 'reason': d['reason']}
+                           for t, d in summary['decisions'].items()])
+    blocks += [_table(choice),
+               f'"keep original" applies when any of AUROC, macro-F1 or balanced accuracy drops more than '
+               f'{summary["max_metric_drop"]} versus any finished original model. CIs are paired patient bootstrap '
+               'intervals of the difference with models fixed.']
+    return blocks
+
+
+def run_improved_stage(original: dict, improved_config_path='configs/improved.yaml', no_unest: bool = False) -> dict:
+    """Run the improved stage after the original suite, then refresh the research report."""
+    from .updated_report import generate_updated_report
+    improved = load_config(improved_config_path)
+    run = Path(original['output_dir']) / 'runs' / original['run_id']
+    if not (run / 'config.json').exists():
+        raise FileNotFoundError(f'No finished original run at {run}; run the original training first')
+    decisions = run_improved(improved, original, no_unest=no_unest)
+    generate_updated_report(original, run, bootstrap=False, improved_dir=improved['output_dir'])
+    return decisions

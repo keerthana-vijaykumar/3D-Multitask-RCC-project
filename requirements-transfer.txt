@@ -3,3 +3,5 @@
 # with torch 2.16 `import monai` fails and UNEST cannot load. monai needs torch>=2.8.
 torch>=2.8,<2.16
 monai==1.6.2
+# Improved stage: tumor surface mesh (marching cubes).
+scikit-image>=0.22,<1

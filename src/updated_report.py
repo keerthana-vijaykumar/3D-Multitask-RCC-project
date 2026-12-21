@@ -46,7 +46,19 @@ def markdown_table(frame,columns=None):
     return '\n'.join(['| '+' | '.join(map(str,frame.columns))+' |','|'+'---|'*len(frame.columns),
                      *['| '+' | '.join(cell(v) for v in row)+' |' for row in frame.itertuples(index=False,name=None)]])
 
-def generate_updated_report(config,run: Path,bootstrap=False):
+def improved_section(improved_dir=None) -> list:
+    """Section G blocks; imported lazily so the original report has no new import-time dependencies."""
+    if improved_dir is None:
+        config_path=Path('configs/improved.yaml')
+        improved_dir=json.loads(config_path.read_text())['output_dir'] if config_path.exists() else 'outputs/improved_01'
+    try:
+        from .improved_run import report_section
+        return report_section(improved_dir)
+    except Exception as exc:  # never let the optional section break the original report
+        return ['## G. Improved stage (per-task models; old vs new)',f'Improved section unavailable: {type(exc).__name__}: {exc}']
+
+def generate_updated_report(config,run: Path,bootstrap=False,improved_dir=None):
+    """Write the research report; section G shows the improved stage from improved_dir (default: configs/improved.yaml)."""
     out=Path(config['output_dir']);summary=json.loads((out/'dataset_summary.json').read_text())
     records=pd.read_csv(out/'dataset_manifest.csv');k=config['training']['folds']
     cache={};rows=[];per_class_rows=[];fold_rows=[];samples=config['training']['bootstrap_samples'] if bootstrap else 0
@@ -175,6 +187,7 @@ def generate_updated_report(config,run: Path,bootstrap=False):
       'Predictions do not establish a basis for choosing partial versus radical nephrectomy. Surgical decisions depend on anatomy, renal function, comorbidity and other factors not validated as a decision endpoint here. Future decision-support research requires external calibration, prespecified clinical utility analyses, physician review and prospective evaluation.',
       '## F. Recommendations',markdown_table(pd.DataFrame(best)),
       'Best point estimates above are provisional descriptions, not a universal winning model. Judge paired intervals, minority-class recall, calibration and clinical operating points. Shared learning is justified only if its controlled comparisons show reproducible endpoint benefit without unacceptable harm elsewhere. Next steps: independently confirm labels and applicability, validate externally, repeat prespecified seeds for finalists, and use inner validation for any focal-loss/task-weight/regularization or partial-fine-tuning search. Do not tune from these outer predictions.',
+      *improved_section(improved_dir),
       '## Reproduction',
       'Run from the repository root: python -m scripts.prepare_updated; python -m scripts.train_updated. To continue an interrupted suite: python -m scripts.train_updated --resume. See README_UPDATED.md for complete VS Code commands, output roles and inference/explanation instructions. Existing historical runs are retained.']
     (run/'research_report.md').write_text('\n\n'.join(lines)+'\n')
