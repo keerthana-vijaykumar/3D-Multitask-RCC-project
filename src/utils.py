@@ -17,7 +17,8 @@ def seed_all(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-    torch.use_deterministic_algorithms(True)
+    # warn_only: MaxPool3d has no deterministic backward pass on CUDA, so strict mode stops ResNet training.
+    torch.use_deterministic_algorithms(True, warn_only=True)
     torch.backends.cudnn.benchmark = False
 
 def write_json(path, data) -> None:

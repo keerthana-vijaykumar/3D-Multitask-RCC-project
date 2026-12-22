@@ -74,6 +74,10 @@ def task_metrics(labels,probabilities):
 def save_state(path,state):
     temporary=path.with_suffix('.tmp');torch.save(state,temporary);temporary.replace(path)
 
+def restore_cuda_rng(state):
+    # A CPU run saves no CUDA state. map_location moves saved states to the GPU, but set_rng_state_all needs CPU tensors.
+    if state.get('cuda_rng') is not None:torch.cuda.set_rng_state_all([s.cpu() for s in state['cuda_rng']])
+
 def fit_updated(records,features,config,run,backbone,variant,tasks,fold,resume=False):
     seed_all(config['seed']+fold)
     name='multitask' if len(tasks)>1 else tasks[0];directory=run/backbone/variant/name/f'fold_{fold}'
@@ -110,7 +114,7 @@ def fit_updated(records,features,config,run,backbone,variant,tasks,fold,resume=F
         start_epoch=state['epoch']+1;best=state['best'];best_nll=state['best_nll'];stale=state['stale']
         random.setstate(state['python_rng']);np.random.set_state(state['numpy_rng']);torch.set_rng_state(state['torch_rng'].cpu())
         loaders['train'].generator.set_state(state['loader_rng'].cpu())
-        if device.type=='cuda':torch.cuda.set_rng_state_all(state['cuda_rng'])
+        if device.type=='cuda':restore_cuda_rng(state)
     write_json(directory/'config.json',config)
     write_json(directory/'architecture.json',{'model':str(model),'trainable_parameters':sum(p.numel() for p in model.parameters()),
        'backbone':backbone,'variant':variant,'frozen_encoder_parameters':33952896 if backbone=='unest_frozen' else 0,

@@ -15,6 +15,22 @@ The original KiTS metadata confirms that 18 stage-zero patients are benign, and 
 
 Primary clinical features are age, BMI, radiographic size, sex and smoking history. Confirm their intended preoperative availability in any future dataset. Ischemia time is excluded from every primary/preoperative model. A separately labeled exploratory postoperative arm adds measured ischemia minutes, missingness and non-applicability status. All imputation, category encoding and scaling fit training patients only.
 
+## One-command run on a GPU server
+
+Put `data.zip` (or an unzipped `data/` folder) and the clinical CSV in the project folder, then:
+
+```bash
+mkdir -p logs && bash run_all.sh 2>&1 | tee -a logs/run_all.log
+```
+
+Use `tmux` or `screen` so a dropped connection does not stop it. The script unzips the data, installs the packages while keeping the installed PyTorch, tests the GPU, sets up the inputs (`scripts/setup_inputs.py`), downloads the UNEST weights, prepares the patients, and runs the original and improved training. It prints `GPU OK`, `Scans found: N of 183` and, at the end, `ALL DONE`.
+
+If something is wrong it prints `STOP:` with the reason: no data, no clinical CSV or several different ones, more than 5 patients without scans, or fewer than 175 patients ready. Fix that and run the same command again; finished steps are reused and training resumes. Do not run two copies at once.
+
+Scans are read from `case_XXXXX/imaging.nii.gz` and `segmentation.nii.gz`, or from `KiTS-XXXXX` DICOM folders with exactly one arterial and one segmentation series, up to 5 levels below `data/`. An existing `outputs/dataset_manifest.csv` is backed up before it is replaced.
+
+On CUDA, `MaxPool3d` has no deterministic backward pass, so GPU runs warn about it and repeated runs can differ slightly. CPU results are unchanged.
+
 ## VS Code setup and execution
 
 Open this directory as the VS Code workspace, select a Python interpreter, then use the integrated terminal:
