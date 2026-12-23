@@ -337,7 +337,8 @@ def measure_patient(patient_id: str, arterial_path: str, segmentation_path: str,
     """One patient's six features plus one quality row per extra series. Uses no tumor-type label."""
     from .series_finder import discover
     cfg = settings(config)
-    ct, labels, affine = arterial_grid(nib.load(arterial_path), nib.load(segmentation_path), cfg)
+    from .dicom_loader import load_pair  # the loader subtype_02 used: NIfTI files or a DICOM folder
+    ct, labels, affine = arterial_grid(*load_pair(arterial_path, segmentation_path), cfg)
     if not np.allclose(nib.affines.voxel_sizes(affine), cfg['spacing_mm']) or \
             not np.allclose(affine[:3, :3], np.eye(3) * cfg['spacing_mm']):
         raise ValueError('Arterial grid is not axis-aligned at the planned spacing')
