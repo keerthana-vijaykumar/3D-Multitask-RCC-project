@@ -1,0 +1,31 @@
+{
+  "original_config": "configs/updated_four_task.yaml",
+  "improved_config": "configs/improved.yaml",
+  "subtype02_config": "configs/subtype_02.yaml",
+  "output_dir": "outputs/subtype_05",
+  "protected_dirs": ["outputs/binary_subtype_04"],
+  "seed": 2026,
+  "bootstrap_samples": 1000,
+  "extra_phase": {
+    "max_shift_mm": 25,
+    "registration_margin_mm": 10,
+    "coarse_step_mm": 3,
+    "mi_bins": 32,
+    "mi_range_hu": [-200, 500],
+    "fat_hu": -20,
+    "max_fat_fraction": 0.05,
+    "erode_mm": 2,
+    "min_eroded_voxels": 100,
+    "min_cortex_washin_hu": 20
+  },
+  "models": {
+    "C": 0.1,
+    "pca_components": 20,
+    "inner_folds": 5,
+    "inner_repeats": 3,
+    "min_auroc_gain": 0.02
+  },
+  "repeat_split_seeds": [2027, 2028, 2029, 2030, 2031],
+  "shuffles": 20,
+  "workers": 4
+}
