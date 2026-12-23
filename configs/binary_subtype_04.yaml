@@ -1,0 +1,9 @@
+{
+  "original_config": "configs/updated_four_task.yaml",
+  "output_dir": "outputs/binary_subtype_04",
+  "run_id": "binary_subtype_04_01",
+  "models": ["unest_frozen", "resnet18", "clinical_only"],
+  "subtype02_dir": "outputs/subtype_02",
+  "improved_dir": "outputs/improved_01",
+  "bootstrap_samples": 1000
+}
