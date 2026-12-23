@@ -1,0 +1,25 @@
+{
+  "original_config": "configs/updated_four_task.yaml",
+  "improved_config": "configs/improved.yaml",
+  "output_dir": "outputs/subtype_02",
+  "seed": 2026,
+  "bootstrap_samples": 1000,
+  "enhancement": {
+    "spacing_mm": 1.0,
+    "crop_margin_mm": 15,
+    "kidney_label": 1,
+    "cortex_depth_mm": 5,
+    "tumor_exclusion_mm": 5,
+    "min_cortex_voxels": 500,
+    "nondark_hu": 30,
+    "top_fraction": 0.1
+  },
+  "models": {
+    "C": 0.1,
+    "pca_components": 20,
+    "inner_folds": 5,
+    "inner_repeats": 3,
+    "min_auroc_gain": 0.02
+  },
+  "repeat_split_seeds": [2027, 2028, 2029, 2030, 2031]
+}
